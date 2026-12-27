@@ -47,6 +47,15 @@ them **through the exported `FreeBytesContainer`**, never with Dart's
 both allocates and frees, exactly as in godash. Hot-path buffers: Dart
 allocates, native only borrows during the call.
 
+Dispatcher snapshot: Dart frees the request container as soon as `RPC`
+returns, but the handler runs later on a dispatcher thread (§6). The shim
+therefore snapshots the container bytes (C `malloc` + `memcpy`) inside the
+`RPC` export, before returning, and frees the snapshot only after `Dispatch`
+returns. Blood borrows the snapshot for the duration of `Dispatch` and
+copies anything it retains (path, payload). Note godash's `bridge.c` only
+*frees* — the alloc/copy helpers are blooder additions to the vendored shim,
+kept separate from the vendored code.
+
 ### 3. Unary calls are async; hot path stays synchronous
 
 All unary RPCs run async (export parses the request, spawns work off the
@@ -54,6 +63,11 @@ Dart platform thread, posts responses via the native port). There is no
 synchronous unary FFI path — it froze the UI in godash and must not return.
 The packed hot path is the deliberate exception: synchronous, scalar-only,
 `@export`-shaped, a few µs per handler.
+
+Mechanism (§6): the `RPC` export itself must not parse or dispatch — it
+snapshots the request bytes and hands off to a C dispatcher thread, then
+returns immediately. Parsing, dispatch, and handler execution all happen
+on dispatcher/pool threads, never on the Dart platform thread.
 
 ### 4. Envelope wire format is a compatibility boundary
 
@@ -68,14 +82,44 @@ No `ffigen_config.yaml`, no generated `native_library.g.dart`. Dart typedefs
 must not carry positional parameter names; `package:fixnum`'s `Int32`
 shadows `dart:ffi.Int32` — use prefixed `ffi.Int32` in native typedefs.
 
-### 6. Embedding runtime
+### 6. Embedding runtime (decided: C dispatcher threads)
 
-Blood `cdylib`/`staticlib` exports require `blood_thread_enter` semantics
-for foreign threads. Determine and document how the Dart platform thread
-and background Blood tasks register before relying on task spawning from
-`RPC`. The generated header (`--emit-header`) declares
-`blood_thread_enter/leave` and trap-code accessors; entries return zero on
-trap, so check `blood_last_trap_code()` where the C ABI has no error channel.
+Decided by spike + probe on blood 0.0.25 (2026-12-28); do not re-litigate
+without new evidence:
+
+- `@export` functions may only `need` extern services — never
+  `std.tasks.Tasks` (the compiler rejects it). Task-using exports wire
+  `provide { std.tasks.PoolTasks } { ... }` inside their own body.
+- A foreign thread calling an `@export` that allocates and runs scoped
+  `fork`/`join` works **without** explicit `blood_thread_enter` — the
+  thread is adopted on its first allocation. The shim still calls
+  `blood_thread_enter/leave` explicitly around dispatch for a deterministic
+  per-thread lifecycle, and checks `blood_last_trap_code()` immediately
+  after the entry returns (entries return zero on trap; the generated
+  `--emit-header` declares both).
+- There is **no detached task spawn**: `fork` outside `scope { ... }` is a
+  compile error, so an export cannot start a handler and return. The C
+  shim therefore owns the threading:
+  - `RPC` (Dart platform thread): snapshot bytes, `pthread_create`, return.
+  - Dispatcher pthread: `blood_thread_enter()` → Blood-only `@export
+    Dispatch(port, ptr, len)` (blocks for the call's lifetime; unary or
+    stream) → trap-code check → `blood_thread_leave()` → free snapshot.
+  - Watchdog pthread: sleeps 5s, calls a Blood `Tick` export for the
+    slow-RPC scan (a scoped fork cannot outlive the call that created it).
+  - `Dispatch`/`Tick` are shim-internal exports; Dart never resolves them.
+- Thread-per-request, not a fixed pool: long-lived streams must not
+  exhaust a pool and block unary calls (the goroutine model). Revisit only
+  with benchmark evidence at the Phase 2 gate; `pthread_create` cost is
+  part of what that gate measures.
+- Responses may be posted from any Blood pool thread:
+  `Dart_PostCObject_DL`/`Dart_CloseNativePort_DL` are dart_native_api
+  symbols, documented any-thread safe in `dart_api_dl.h`.
+- The Dart platform thread only runs `InitializeDartAPI`/`RPC`/
+  `FreeBytesContainer`, which are extern forwards with no Blood-heap
+  allocation; it needs no explicit registration. If a future export
+  allocates on that thread, the entry wrapper adopts it automatically.
+- Native-only: the web target (Phase 5) has no dispatcher threads —
+  wasm is single-threaded and the JS host drives dispatch directly.
 
 ## Code generation pipeline (target)
 
@@ -107,7 +151,7 @@ Windows/Linux native were unsupported in godash and stay out of scope
 
 | path | what it is |
 |---|---|
-| `csrc/` | vendored godash C glue (`bridge.c`, `dart_api_dl.c`, headers) |
+| `csrc/` | vendored godash C glue (`bridge.c`, `dart_api_dl.c`, headers) + blooder dispatcher-thread/alloc extensions to `bridge.c` (§6) |
 | `dart_api/` | Blood bindings over the C shim (InitializeDartAPI, PostPointerAddress, containers) |
 | `rpc/` | dispatch core: Call/CallSink, push, reverse calls, port cancel |
 | `pb/` | envelope types + marshal (hand-written, wire-compatible) |
@@ -118,6 +162,12 @@ Windows/Linux native were unsupported in godash and stay out of scope
 
 ## Status
 
-Scaffolding phase. The export ABI was verified end-to-end in a Blood spike
-(macOS cdylib / iOS staticlib / Android cdylib export the exact Dart
-symbols). See `docs/TODO.md`.
+Phase 0 scaffold is in place: `package.blood` (toolchain pinned
+`0.0.25`), `main.blood` seed exports, vendored `csrc/` (incl. the Dart
+header closure), `scripts/wasm-env.sh` + `wasmwrap/clang`. `blood check`
+and `blood test` pass; macOS cdylib and both wasm cdylib targets build
+from the seed. The export ABI was previously verified end-to-end in a
+Blood spike (macOS cdylib / iOS staticlib / Android cdylib), and the
+embedding contract is decided (§6: C dispatcher threads, probe-verified
+on blood 0.0.25). Phase 1 (shim dispatcher + `dart_api`/`pb`/`rpc` cores)
+is next. See `docs/TODO.md`.

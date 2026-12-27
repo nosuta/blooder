@@ -1,0 +1,14 @@
+Package {
+    name: "blooder"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["InitializeDartAPI", "RPC", "FreeBytesContainer", "CalcService_Add"]
+        common: Link {
+            c_sources: [
+                "csrc/bridge.c",
+                "csrc/dart_api_dl.c",
+            ]
+            include_dirs: ["csrc"]
+        }
+    }
+}

@@ -1,0 +1,44 @@
+// Phase 0 seed: the export-ABI spike shape (BytesContainer @repr(C) plus
+// the four Dart-visible @exports), verified to produce the exact symbols
+// Dart resolves dynamically (see AGENTS.md §1). Phase 1 replaces the stub
+// bodies with the extern-service bindings and adds the shim-internal
+// Dispatch/Tick exports (AGENTS.md §6); the C symbols stay identical.
+namespace blooder
+
+@repr(C) @derive(Copy)
+pub struct BytesContainer {
+    message: std.ffi.Ptr<u8>,
+    size: i32,
+}
+
+@export("InitializeDartAPI")
+pub fn initialize_dart_api(api: Option<std.ffi.Ptr<u8>>) -> i64 {
+    if api.is_some() { 0 } else { -1 }
+}
+
+@export("RPC")
+pub fn rpc(port: i64, payload: Option<std.ffi.Ptr<BytesContainer>>) {
+    let _ = port
+    let _ = payload
+}
+
+@export("FreeBytesContainer")
+pub fn free_bytes_container(payload: Option<std.ffi.Ptr<BytesContainer>>) {
+    let _ = payload
+}
+
+@export("CalcService_Add")
+pub fn calc_add(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let _ = req
+    let _ = resp
+    0
+}
+
+test "seed ABI shape: stub exports are callable with NULL pointers" {
+    let no_api: Option<std.ffi.Ptr<u8>> = .None
+    assert initialize_dart_api(no_api) == -1
+    let no_container: Option<std.ffi.Ptr<BytesContainer>> = .None
+    rpc(0, no_container)
+    free_bytes_container(no_container)
+    assert calc_add(no_api, no_api) == 0
+}

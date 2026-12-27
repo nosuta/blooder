@@ -12,38 +12,74 @@ codegen second, CLI rewrite last, web last.
 
 ## Phase 0 — Scaffolding
 
-- [ ] `package.blood` with pinned `toolchain:`; copy the export-ABI spike
-      shape (BytesContainer `@repr(C)`, four `@export`s) as the seed.
-- [ ] Vendor godash C glue into `csrc/`: `bridge.c`, `dart_api_dl.c`,
-      `dart_api_dl.h`, `bridge.h` from `../godash/dart_api/`.
-- [ ] wasi env script in-repo (`scripts/wasm-env.sh` →
+- [x] `package.blood` with pinned `toolchain: "0.0.25"`; copy the
+      export-ABI spike shape (BytesContainer `@repr(C)`, four `@export`s)
+      as the seed in `main.blood` (package `blooder`). Phase 1 adds the
+      shim-internal `Dispatch`/`Tick` exports (§6) and replaces the stub
+      bodies.
+- [x] Vendor godash C glue into `csrc/`: `bridge.c`, `dart_api_dl.c`,
+      `dart_api_dl.h`, `bridge.h` from `../godash/dart_api/`, plus the
+      header closure those files need to compile (`dart_api.h`,
+      `dart_native_api.h`, `dart_version.h`,
+      `internal/dart_api_dl_impl.h`, `DART_LICENSE`). `bridge.c` is then
+      extended (clearly separated from vendored code, Phase 1) with
+      blooder's dispatcher-thread and container alloc/copy helpers —
+      godash's shim only frees; there is no C-side alloc or copy to vendor.
+- [x] wasi env script in-repo (`scripts/wasm-env.sh` →
       `source ~/.local/wasi-sdk-env.sh` + `wasmwrap/clang` from the
-      nostr spike pattern).
+      nostr spike pattern). Verified: macOS cdylib and both
+      `wasm32-wasip1` / `wasm32-unknown-unknown` cdylib builds pass from
+      the seed.
 
 ## Phase 1 — Native runtime core (gate: one round-trip)
 
-- [ ] `dart_api`: Blood `extern service` over the C shim —
-      `Dart_InitializeApiDL` forwarding, `PostPointerAddress`,
-      `CloseNativePort`, container alloc/free **in C** (allocator
-      contract: Dart frees responses through our exported
-      `FreeBytesContainer`).
+- [ ] `dart_api` + shim dispatcher: Blood `extern service` over the C
+      shim — `Dart_InitializeApiDL` forwarding (`InitializeDartAPI`
+      returns its result), `PostPointerAddress`, `CloseNativePort`,
+      container alloc/free/copy **in C** (allocator contract: Dart frees
+      responses through our exported `FreeBytesContainer`). The shim
+      (`csrc/bridge.c` extensions) also owns threading (AGENTS.md §6):
+      the `RPC` export snapshots the request bytes and `pthread_create`s
+      a dispatcher thread, which does `blood_thread_enter()` → Blood-only
+      `@export Dispatch(port, ptr, len)` → `blood_last_trap_code()` check
+      → `blood_thread_leave()` → frees the snapshot; plus a watchdog
+      pthread ticking a Blood `Tick` export every 5s. `Dispatch`/`Tick`
+      are shim-internal — Dart never resolves them. Thread-per-request,
+      no fixed pool (streams must not starve unary calls).
 - [ ] `pb`: envelope types + hand-written marshal/unmarshal,
       byte-compatible with `proto/core.proto` (Init/Cancel/RpcRequest/
       ReverseResponse; Error/Done/Push/RpcResponse). Reuse-buffer
       marshal optimization only after correctness vectors pass
-      (`../godash/pb/envelope_test.go`).
+      (`../godash/pb/envelope_test.go`). Malformed input must fail as a
+      typed error (→ `Error` + `Done`), never trap: an `@export` trap
+      returns zero with no response posted.
 - [ ] `rpc`: port dispatch semantics from `../godash/rpc/rpc.go`
       (async unary + streams, reverse-call pending map, port cancel,
-      slow-RPC watchdog, streaming-path registry) as sans-I/O core with
-      Blood tasks. Keep `request_port` stamping web-only.
-- [ ] **Embedding spike (gate)**: `blood_thread_enter/leave` lifecycle
-      when Dart's platform thread calls `RPC` and Blood tasks run on
-      runtime threads. Decide where registration happens
-      (`InitializeDartAPI` is the natural first call). Document the
-      contract in AGENTS.md terms before building on it.
-- [ ] Vertical smoke: Dart `Transport.unary` → `RPC` export → handler →
-      `SendPointerAddress` response → Done, on macOS. Then streams,
-      push, reverse call.
+      slow-RPC watchdog, streaming-path registry; `rpc_test.go` as
+      additional vectors) as sans-I/O core with Blood tasks. Keep
+      `request_port` stamping web-only. Invocation model: core state
+      (cancels, reversePending, inflight, streamingPaths, push port) is
+      process-global behind Mutex/Shared; each `Dispatch` provides
+      `PoolTasks`, runs the dispatch/relay body on its dispatcher
+      thread, and forks handlers inside a `scope` joined by the relay.
+      The unary deadline is armed as a scoped sleep-fork cancelling the
+      call token (streams exempt, as in godash). The reverse-response
+      path is a plain channel send on the dispatcher thread — it must
+      not require a pool fork, or a pool saturated with handler tasks
+      blocked in reverse calls could deadlock the reply.
+- [ ] **Embedding contract (decided, was the gate)**: spike + probe on
+      blood 0.0.25 proved: exports may only `need` extern services
+      (`provide { PoolTasks }` inside the export body instead); foreign
+      threads auto-register on first allocation, explicit
+      `blood_thread_enter/leave` in shim threads is belt-and-braces; no
+      detached `fork` exists outside `scope`, so the C dispatcher thread
+      above is mandatory. Contract recorded in AGENTS.md §6. Remaining
+      work is implementing the shim dispatcher + `Dispatch` entry.
+- [ ] Vertical smoke: Dart `Transport.unary` → `RPC` export → snapshot →
+      dispatcher thread → handler → `SendPointerAddress` response →
+      Done, on macOS. Assert the request container is freed right after
+      `RPC` returns while the handler still completes (snapshot
+      ownership). Then streams, push, reverse call.
 
 ## Phase 2 — Hot path
 
@@ -121,8 +157,6 @@ codegen second, CLI rewrite last, web last.
 
 ## Open questions
 
-- Thread-enter contract (Phase 1 gate) — may force a C-side dispatcher
-  thread in the shim.
 - Interim CLI ownership: blooder-repo scripts vs ../godash cmd/godash
   calling `blood build` (recommend the latter until Phase 6).
 - Dart protoc plugin: port now or ship the Go plugin as a stopgap?
