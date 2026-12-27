@@ -1,0 +1,688 @@
+// Hand-written envelope types + marshal/unmarshal for proto/core.proto.
+// Byte-compatible with godash's MarshalVT output: the golden vectors in
+// the tests below were generated from ../godash/pb. Field emission order
+// matches vtproto (Request{port, oneof}, Response{request_port, oneof},
+// other messages in ascending field-number order); proto3 defaults
+// (0, "", empty bytes) are omitted on encode. Decode accepts any field
+// order and skips unknown fields. Malformed input fails with
+// std.Malformed, never traps (an @export trap would lose the response).
+namespace blooder.pb
+
+@derive(Eq)
+pub struct Error {
+    code: i32 = 0,
+    message: str = "",
+}
+
+@derive(Eq)
+pub struct Done {
+    code: i32 = 0,
+    message: str = "",
+}
+
+@derive(Eq)
+pub struct Cancel {
+    port: i64 = 0,
+    code: i32 = 0,
+    message: str = "",
+}
+
+@derive(Eq)
+pub struct Init {
+    push_port: i64 = 0,
+    temp_dir: str = "",
+    support_dir: str = "",
+    documents_dir: str = "",
+    app_encryption_key: str = "",
+}
+
+@derive(Eq)
+pub struct ReverseResponse {
+    reverse_port: i64 = 0,
+    payload: Vec<u8> = [],
+}
+
+@derive(Eq)
+pub struct RpcRequest {
+    path: str = "",
+    payload: Vec<u8> = [],
+}
+
+@derive(Eq)
+pub struct RpcResponse {
+    payload: Vec<u8> = [],
+}
+
+@derive(Eq)
+pub struct Push {
+    type_: str = "",
+    payload: Vec<u8> = [],
+    reverse_port: i64 = 0,
+}
+
+@derive(Eq)
+pub enum RequestKind {
+    Init(Init),
+    Cancel(Cancel),
+    RpcRequest(RpcRequest),
+    ReverseResponse(ReverseResponse),
+    None,
+}
+
+@derive(Eq)
+pub struct Request {
+    port: i64 = 0,
+    kind: RequestKind = .None,
+}
+
+@derive(Eq)
+pub enum ResponseKind {
+    Error(Error),
+    Done(Done),
+    Push(Push),
+    RpcResponse(RpcResponse),
+    None,
+}
+
+@derive(Eq)
+pub struct Response {
+    request_port: i64 = 0,
+    kind: ResponseKind = .None,
+}
+
+// --- wire helpers -----------------------------------------------------------
+
+priv fn put_varint(mut out: Vec<u8>, v: u64) {
+    let x = v
+    loop (n: u64 = 0u64) {
+        let b = x % 128u64
+        x = x / 128u64
+        if x == 0u64 {
+            out.push(b.to_u8())
+            break
+        }
+        out.push((b + 128u64).to_u8())
+        continue(n + 1u64)
+    }
+}
+
+priv fn put_tag(mut out: Vec<u8>, field: u64, wire: u64) {
+    put_varint(mut out, field * 8u64 + wire)
+}
+
+priv fn put_i64(mut out: Vec<u8>, field: u64, v: i64) {
+    if v != 0i64 {
+        put_tag(mut out, field, 0u64)
+        put_varint(mut out, v.to_u64())
+    }
+}
+
+priv fn put_i32(mut out: Vec<u8>, field: u64, v: i32) {
+    if v != 0i32 {
+        put_tag(mut out, field, 0u64)
+        // Sign-extend like protobuf int32: negatives take 10 varint bytes.
+        put_varint(mut out, v.to_i64().to_u64())
+    }
+}
+
+priv fn put_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
+    if data.len() > 0u64 {
+        put_tag(mut out, field, 2u64)
+        put_varint(mut out, data.len())
+        out.push_bytes(data)
+    }
+}
+
+priv fn put_str(mut out: Vec<u8>, field: u64, s: str) {
+    if s.len() > 0u64 {
+        put_tag(mut out, field, 2u64)
+        let bs = std.bytes.Bytes.new()
+        bs.push_str(s)
+        put_varint(mut out, bs.len())
+        out.push_bytes(bs.view_of())
+    }
+}
+
+priv fn read_varint(data: [u8], mut pos: u64) -> u64 fails { std.Malformed } {
+    loop (shift: u64 = 0u64, acc: u64 = 0u64) {
+        if pos >= data.len() {
+            fail std.Malformed { at: pos }
+        }
+        let b = data[pos]
+        pos = pos + 1u64
+        if shift == 63u64 {
+            if b > 1u8 {
+                fail std.Malformed { at: pos }
+            }
+            break acc | (b.to_u64() * 9223372036854775808u64)
+        }
+        let next = acc | ((b.to_u64() % 128u64) << shift)
+        if b < 128u8 {
+            break next
+        }
+        continue(shift + 7u64, next)
+    }
+}
+
+priv fn read_tag(data: [u8], mut pos: u64) -> (u64, u64) fails { std.Malformed } {
+    let tag = read_varint(data, mut pos)?
+    (tag / 8u64, tag % 8u64)
+}
+
+priv fn read_len_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { std.Malformed } {
+    let len = read_varint(data, mut pos)?
+    if len > data.len() || pos + len > data.len() {
+        fail std.Malformed { at: pos }
+    }
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    for i in 0u64..len {
+        out[i] = data[pos + i]
+    }
+    pos = pos + len
+    out
+}
+
+priv fn skip_field(data: [u8], mut pos: u64, wire: u64) fails { std.Malformed } {
+    match wire {
+        0u64 => {
+            let _ = read_varint(data, mut pos)?
+            ()
+        }
+        1u64 => {
+            if pos + 8u64 > data.len() {
+                fail std.Malformed { at: pos }
+            }
+            pos = pos + 8u64
+        }
+        2u64 => {
+            let _ = read_len_bytes(data, mut pos)?
+            ()
+        }
+        5u64 => {
+            if pos + 4u64 > data.len() {
+                fail std.Malformed { at: pos }
+            }
+            pos = pos + 4u64
+        }
+        _ => fail std.Malformed { at: pos },
+    }
+}
+
+// --- marshal (encode) -------------------------------------------------------
+
+pub fn Error.marshal(e: Error) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_i32(mut out, 1u64, e.code)
+    put_str(mut out, 2u64, e.message)
+    out
+}
+
+pub fn Done.marshal(e: Done) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_i32(mut out, 1u64, e.code)
+    put_str(mut out, 2u64, e.message)
+    out
+}
+
+pub fn Cancel.marshal(e: Cancel) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_i32(mut out, 1u64, e.code)
+    put_str(mut out, 2u64, e.message)
+    put_i64(mut out, 3u64, e.port)
+    out
+}
+
+pub fn Init.marshal(e: Init) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_i64(mut out, 1u64, e.push_port)
+    put_str(mut out, 2u64, e.temp_dir)
+    put_str(mut out, 3u64, e.support_dir)
+    put_str(mut out, 4u64, e.documents_dir)
+    put_str(mut out, 5u64, e.app_encryption_key)
+    out
+}
+
+pub fn ReverseResponse.marshal(e: ReverseResponse) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_i64(mut out, 1u64, e.reverse_port)
+    put_bytes(mut out, 2u64, e.payload.view_of())
+    out
+}
+
+pub fn RpcRequest.marshal(e: RpcRequest) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_str(mut out, 1u64, e.path)
+    put_bytes(mut out, 2u64, e.payload.view_of())
+    out
+}
+
+pub fn RpcResponse.marshal(e: RpcResponse) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_bytes(mut out, 1u64, e.payload.view_of())
+    out
+}
+
+pub fn Push.marshal(e: Push) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_str(mut out, 1u64, e.type_)
+    put_bytes(mut out, 2u64, e.payload.view_of())
+    put_i64(mut out, 3u64, e.reverse_port)
+    out
+}
+
+priv fn put_len_msg(mut out: Vec<u8>, field: u64, body: Vec<u8>) {
+    put_tag(mut out, field, 2u64)
+    put_varint(mut out, body.len())
+    out.push_bytes(body.view_of())
+}
+
+pub fn Request.marshal(r: Request) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_i64(mut out, 5u64, r.port)
+    match r.kind {
+        .Init(v) => put_len_msg(mut out, 1u64, v.marshal()),
+        .Cancel(v) => put_len_msg(mut out, 4u64, v.marshal()),
+        .RpcRequest(v) => put_len_msg(mut out, 10u64, v.marshal()),
+        .ReverseResponse(v) => put_len_msg(mut out, 11u64, v.marshal()),
+        .None => {}
+    }
+    out
+}
+
+pub fn Response.marshal(r: Response) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_i64(mut out, 12u64, r.request_port)
+    match r.kind {
+        .Error(v) => put_len_msg(mut out, 1u64, v.marshal()),
+        .Done(v) => put_len_msg(mut out, 6u64, v.marshal()),
+        .Push(v) => put_len_msg(mut out, 7u64, v.marshal()),
+        .RpcResponse(v) => put_len_msg(mut out, 10u64, v.marshal()),
+        .None => {}
+    }
+    out
+}
+
+// --- unmarshal (decode) -----------------------------------------------------
+
+pub fn Error.unmarshal(data: [u8]) -> Error fails { std.Malformed } {
+    let pos: u64 = 0
+    let code: i32 = 0
+    let message: str = ""
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 0u64) => code = read_varint(data, mut pos)?.to_i64().to_i32(),
+            (2u64, 2u64) => message = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    Error { code: code, message: message }
+}
+
+pub fn Done.unmarshal(data: [u8]) -> Done fails { std.Malformed } {
+    let pos: u64 = 0
+    let code: i32 = 0
+    let message: str = ""
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 0u64) => code = read_varint(data, mut pos)?.to_i64().to_i32(),
+            (2u64, 2u64) => message = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    Done { code: code, message: message }
+}
+
+pub fn Cancel.unmarshal(data: [u8]) -> Cancel fails { std.Malformed } {
+    let pos: u64 = 0
+    let port: i64 = 0
+    let code: i32 = 0
+    let message: str = ""
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 0u64) => code = read_varint(data, mut pos)?.to_i64().to_i32(),
+            (2u64, 2u64) => message = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            (3u64, 0u64) => port = read_varint(data, mut pos)?.to_i64(),
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    Cancel { port: port, code: code, message: message }
+}
+
+pub fn Init.unmarshal(data: [u8]) -> Init fails { std.Malformed } {
+    let pos: u64 = 0
+    let push_port: i64 = 0
+    let temp_dir: str = ""
+    let support_dir: str = ""
+    let documents_dir: str = ""
+    let app_encryption_key: str = ""
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 0u64) => push_port = read_varint(data, mut pos)?.to_i64(),
+            (2u64, 2u64) => temp_dir = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            (3u64, 2u64) => support_dir = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            (4u64, 2u64) => documents_dir = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            (5u64, 2u64) => app_encryption_key = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    Init {
+        push_port: push_port,
+        temp_dir: temp_dir,
+        support_dir: support_dir,
+        documents_dir: documents_dir,
+        app_encryption_key: app_encryption_key,
+    }
+}
+
+pub fn ReverseResponse.unmarshal(data: [u8]) -> ReverseResponse fails { std.Malformed } {
+    let pos: u64 = 0
+    let reverse_port: i64 = 0
+    let payload: Vec<u8> = []
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 0u64) => reverse_port = read_varint(data, mut pos)?.to_i64(),
+            (2u64, 2u64) => payload = read_len_bytes(data, mut pos)?,
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    ReverseResponse { reverse_port: reverse_port, payload: payload }
+}
+
+pub fn RpcRequest.unmarshal(data: [u8]) -> RpcRequest fails { std.Malformed } {
+    let pos: u64 = 0
+    let path: str = ""
+    let payload: Vec<u8> = []
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 2u64) => path = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            (2u64, 2u64) => payload = read_len_bytes(data, mut pos)?,
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    RpcRequest { path: path, payload: payload }
+}
+
+pub fn RpcResponse.unmarshal(data: [u8]) -> RpcResponse fails { std.Malformed } {
+    let pos: u64 = 0
+    let payload: Vec<u8> = []
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 2u64) => payload = read_len_bytes(data, mut pos)?,
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    RpcResponse { payload: payload }
+}
+
+pub fn Push.unmarshal(data: [u8]) -> Push fails { std.Malformed } {
+    let pos: u64 = 0
+    let type_: str = ""
+    let payload: Vec<u8> = []
+    let reverse_port: i64 = 0
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (1u64, 2u64) => type_ = std.text.from_utf8(read_len_bytes(data, mut pos)?)?,
+            (2u64, 2u64) => payload = read_len_bytes(data, mut pos)?,
+            (3u64, 0u64) => reverse_port = read_varint(data, mut pos)?.to_i64(),
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    Push { type_: type_, payload: payload, reverse_port: reverse_port }
+}
+
+pub fn Request.unmarshal(data: [u8]) -> Request fails { std.Malformed } {
+    let pos: u64 = 0
+    let port: i64 = 0
+    let kind: RequestKind = .None
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (5u64, 0u64) => port = read_varint(data, mut pos)?.to_i64(),
+            (1u64, 2u64) => kind = .Init(Init.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            (4u64, 2u64) => kind = .Cancel(Cancel.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            (10u64, 2u64) => kind = .RpcRequest(RpcRequest.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            (11u64, 2u64) => kind = .ReverseResponse(ReverseResponse.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    Request { port: port, kind: kind }
+}
+
+pub fn Response.unmarshal(data: [u8]) -> Response fails { std.Malformed } {
+    let pos: u64 = 0
+    let request_port: i64 = 0
+    let kind: ResponseKind = .None
+    loop {
+        if pos >= data.len() {
+            break
+        }
+        let (field, wire) = read_tag(data, mut pos)?
+        match (field, wire) {
+            (12u64, 0u64) => request_port = read_varint(data, mut pos)?.to_i64(),
+            (1u64, 2u64) => kind = .Error(Error.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            (6u64, 2u64) => kind = .Done(Done.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            (7u64, 2u64) => kind = .Push(Push.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            (10u64, 2u64) => kind = .RpcResponse(RpcResponse.unmarshal(read_len_bytes(data, mut pos)?.view_of())?),
+            _ => skip_field(data, mut pos, wire)?,
+        }
+    }
+    Response { request_port: request_port, kind: kind }
+}
+
+// --- tests ------------------------------------------------------------------
+// Golden vectors generated from godash's MarshalVT (see header comment);
+// the cases mirror ../godash/pb/envelope_test.go.
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 97u8 {
+        b - 87u8
+    } else if b >= 65u8 {
+        b - 55u8
+    } else {
+        b - 48u8
+    }
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let bs = std.bytes.Bytes.new()
+    bs.push_str(s)
+    let raw = bs.view_of()
+    let out: Vec<u8> = Vec.filled(raw.len() / 2u64, 0u8)
+    for i in 0u64..out.len() {
+        out[i] = hex_val(raw[i * 2u64]) * 16u8 + hex_val(raw[i * 2u64 + 1u64])
+    }
+    out
+}
+
+priv fn req_or_fallback(data: [u8], fallback: Request) -> Request {
+    Request.unmarshal(data) catch { _ => fallback }
+}
+
+priv fn resp_or_fallback(data: [u8], fallback: Response) -> Response {
+    Response.unmarshal(data) catch { _ => fallback }
+}
+
+priv fn req_parse_fails(data: [u8]) -> bool {
+    Request.unmarshal(data) catch { _ => return true }
+    false
+}
+
+test "pb golden: Request vectors decode and re-encode byte-identically" {
+    let bad = Request { port: -1, kind: .None }
+
+    let init = Request {
+        port: 7,
+        kind: .Init(Init {
+            push_port: 1,
+            temp_dir: "/tmp",
+            support_dir: "/support",
+            documents_dir: "/docs",
+            app_encryption_key: "secret",
+        }),
+    }
+    let wire = hex_bytes("28070a21080112042f746d701a082f737570706f727422052f646f63732a06736563726574")
+    assert req_or_fallback(wire.view_of(), bad) == init
+    assert init.marshal() == wire
+
+    let cancel = Request {
+        port: 8,
+        kind: .Cancel(Cancel { port: 3, code: 1, message: "cancel" }),
+    }
+    let wire = hex_bytes("2808220c0801120663616e63656c1803")
+    assert req_or_fallback(wire.view_of(), bad) == cancel
+    assert cancel.marshal() == wire
+
+    let rpc = Request {
+        port: 9,
+        kind: .RpcRequest(RpcRequest { path: "/svc/method", payload: [0u8, 1u8, 2u8, 255u8] }),
+    }
+    let wire = hex_bytes("280952130a0b2f7376632f6d6574686f641204000102ff")
+    assert req_or_fallback(wire.view_of(), bad) == rpc
+    assert rpc.marshal() == wire
+
+    let reverse = Request {
+        port: 10,
+        kind: .ReverseResponse(ReverseResponse { reverse_port: 4, payload: str_bytes_vec("reply") }),
+    }
+    let wire = hex_bytes("280a5a09080412057265706c79")
+    assert req_or_fallback(wire.view_of(), bad) == reverse
+    assert reverse.marshal() == wire
+
+    let port_only = Request { port: 11, kind: .None }
+    let wire = hex_bytes("280b")
+    assert req_or_fallback(wire.view_of(), bad) == port_only
+    assert port_only.marshal() == wire
+
+    let unknown = Request {
+        port: 42,
+        kind: .RpcRequest(RpcRequest { path: "/nope", payload: [] }),
+    }
+    let wire = hex_bytes("282a52070a052f6e6f7065")
+    assert req_or_fallback(wire.view_of(), bad) == unknown
+    assert unknown.marshal() == wire
+}
+
+priv fn str_bytes_vec(s: str) -> Vec<u8> {
+    let bs = std.bytes.Bytes.new()
+    bs.push_str(s)
+    let raw = bs.view_of()
+    let out: Vec<u8> = Vec.filled(raw.len(), 0u8)
+    for i in 0u64..raw.len() {
+        out[i] = raw[i]
+    }
+    out
+}
+
+test "pb golden: Response vectors decode and re-encode byte-identically" {
+    let bad = Response { request_port: -1, kind: .None }
+
+    let err = Response { request_port: 0, kind: .Error(Error { code: 404, message: "nope" }) }
+    let wire = hex_bytes("0a0908940312046e6f7065")
+    assert resp_or_fallback(wire.view_of(), bad) == err
+    assert err.marshal() == wire
+
+    let done = Response { request_port: 0, kind: .Done(Done { code: 1, message: "done" }) }
+    let wire = hex_bytes("320808011204646f6e65")
+    assert resp_or_fallback(wire.view_of(), bad) == done
+    assert done.marshal() == wire
+
+    let done_empty = Response { request_port: 0, kind: .Done(Done { code: 0, message: "" }) }
+    let wire = hex_bytes("3200")
+    assert resp_or_fallback(wire.view_of(), bad) == done_empty
+    assert done_empty.marshal() == wire
+
+    let push = Response {
+        request_port: 0,
+        kind: .Push(Push { type_: "pb.Tick", payload: [9u8, 9u8], reverse_port: 42 }),
+    }
+    let wire = hex_bytes("3a0f0a0770622e5469636b12020909182a")
+    assert resp_or_fallback(wire.view_of(), bad) == push
+    assert push.marshal() == wire
+
+    let rpc = Response {
+        request_port: 0,
+        kind: .RpcResponse(RpcResponse { payload: str_bytes_vec("payload") }),
+    }
+    let wire = hex_bytes("52090a077061796c6f6164")
+    assert resp_or_fallback(wire.view_of(), bad) == rpc
+    assert rpc.marshal() == wire
+
+    let done_rp = Response { request_port: 77, kind: .Done(Done { code: 0, message: "" }) }
+    let wire = hex_bytes("604d3200")
+    assert resp_or_fallback(wire.view_of(), bad) == done_rp
+    assert done_rp.marshal() == wire
+
+    let empty = Response { request_port: 0, kind: .None }
+    let wire = hex_bytes("")
+    assert resp_or_fallback(wire.view_of(), bad) == empty
+    assert empty.marshal() == wire
+
+    let err_neg = Response { request_port: 0, kind: .Error(Error { code: -7, message: "" }) }
+    let wire = hex_bytes("0a0b08f9ffffffffffffffff01")
+    assert resp_or_fallback(wire.view_of(), bad) == err_neg
+    assert err_neg.marshal() == wire
+}
+
+test "pb robustness: malformed inputs fail, never trap" {
+    let one_ff: Vec<u8> = [0xffu8]
+    assert req_parse_fails(one_ff.view_of())
+    let four_ff: Vec<u8> = [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    assert req_parse_fails(four_ff.view_of())
+    let just_tag: Vec<u8> = [0x08u8]
+    assert req_parse_fails(just_tag.view_of())
+    let trunc_varint: Vec<u8> = [0x08u8, 0xffu8, 0xffu8, 0xffu8]
+    assert req_parse_fails(trunc_varint.view_of())
+    let huge_len: Vec<u8> = [0x7au8, 0xffu8, 0xffu8, 0xffu8, 0x0fu8]
+    assert req_parse_fails(huge_len.view_of())
+
+    let noise: Vec<u8> = Vec.filled(64u64, 0xffu8)
+    assert req_parse_fails(noise.view_of())
+
+    // Truncated golden: Init wire cut in half.
+    let wire = hex_bytes("28070a21080112042f746d701a082f737570706f727422052f646f63732a06736563726574")
+    let half: Vec<u8> = Vec.filled(wire.len() / 2u64, 0u8)
+    for i in 0u64..half.len() {
+        half[i] = wire[i]
+    }
+    assert req_parse_fails(half.view_of())
+
+    // Empty input is a valid empty message (no panic, defaults).
+    let empty_req = Request { port: 0, kind: .None }
+    let empty_bytes: Vec<u8> = []
+    assert req_or_fallback(empty_bytes.view_of(), Request { port: -1, kind: .None }) == empty_req
+}

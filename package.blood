@@ -2,7 +2,12 @@ Package {
     name: "blooder"
     toolchain: "0.0.25"
     ffi: Ffi {
-        symbols: ["InitializeDartAPI", "RPC", "FreeBytesContainer", "CalcService_Add"]
+        symbols: [
+            "InitializeDartAPI", "RPC", "FreeBytesContainer", "CalcService_Add", "RunCore",
+            "Dart_InitializeApiDL", "GoDart_PostPointerAddress", "GoDart_CloseNativePort",
+            "GoDash_FreeBytesContainer", "GoDash_AllocContainer", "GoDash_RpcEnqueue",
+            "GoDash_JobPeek", "GoDash_JobCopy", "GoDash_JobPop", "GoDash_StartCore",
+        ]
         common: Link {
             c_sources: [
                 "csrc/bridge.c",

@@ -15,7 +15,7 @@ codegen second, CLI rewrite last, web last.
 - [x] `package.blood` with pinned `toolchain: "0.0.25"`; copy the
       export-ABI spike shape (BytesContainer `@repr(C)`, four `@export`s)
       as the seed in `main.blood` (package `blooder`). Phase 1 adds the
-      shim-internal `Dispatch`/`Tick` exports (§6) and replaces the stub
+      shim-internal `RunCore` export (§6) and replaces the stub
       bodies.
 - [x] Vendor godash C glue into `csrc/`: `bridge.c`, `dart_api_dl.c`,
       `dart_api_dl.h`, `bridge.h` from `../godash/dart_api/`, plus the
@@ -33,53 +33,60 @@ codegen second, CLI rewrite last, web last.
 
 ## Phase 1 — Native runtime core (gate: one round-trip)
 
-- [ ] `dart_api` + shim dispatcher: Blood `extern service` over the C
+- [x] `dart_api` + shim core thread: Blood `extern service` over the C
       shim — `Dart_InitializeApiDL` forwarding (`InitializeDartAPI`
-      returns its result), `PostPointerAddress`, `CloseNativePort`,
-      container alloc/free/copy **in C** (allocator contract: Dart frees
-      responses through our exported `FreeBytesContainer`). The shim
-      (`csrc/bridge.c` extensions) also owns threading (AGENTS.md §6):
-      the `RPC` export snapshots the request bytes and `pthread_create`s
-      a dispatcher thread, which does `blood_thread_enter()` → Blood-only
-      `@export Dispatch(port, ptr, len)` → `blood_last_trap_code()` check
-      → `blood_thread_leave()` → frees the snapshot; plus a watchdog
-      pthread ticking a Blood `Tick` export every 5s. `Dispatch`/`Tick`
-      are shim-internal — Dart never resolves them. Thread-per-request,
-      no fixed pool (streams must not starve unary calls).
-- [ ] `pb`: envelope types + hand-written marshal/unmarshal,
+      returns its result and starts the core), `PostPointerAddress`,
+      `CloseNativePort`, container alloc/free/copy **in C** (allocator
+      contract: Dart frees responses through our exported
+      `FreeBytesContainer`). The shim (`csrc/bridge.c` extensions) also
+      owns threading + the job queue (AGENTS.md §6): `RPC` snapshots the
+      request into an unbounded mutex/condvar queue and returns; one
+      core pthread (`pthread_once` from `InitializeDartAPI`) does
+      `blood_thread_enter()` → shim-internal `@export RunCore` →
+      trap-code check on exit; the supervisor consumes jobs via
+      `job_peek` (5s timeout doubles as the watchdog tick) / `job_copy`
+      / `job_pop`. Supervisor-probe-verified on blood 0.0.25.
+- [x] `pb`: envelope types + hand-written marshal/unmarshal,
       byte-compatible with `proto/core.proto` (Init/Cancel/RpcRequest/
       ReverseResponse; Error/Done/Push/RpcResponse). Reuse-buffer
       marshal optimization only after correctness vectors pass
       (`../godash/pb/envelope_test.go`). Malformed input must fail as a
       typed error (→ `Error` + `Done`), never trap: an `@export` trap
       returns zero with no response posted.
-- [ ] `rpc`: port dispatch semantics from `../godash/rpc/rpc.go`
+- [x] `rpc`: port dispatch semantics from `../godash/rpc/rpc.go`
       (async unary + streams, reverse-call pending map, port cancel,
       slow-RPC watchdog, streaming-path registry; `rpc_test.go` as
       additional vectors) as sans-I/O core with Blood tasks. Keep
-      `request_port` stamping web-only. Invocation model: core state
-      (cancels, reversePending, inflight, streamingPaths, push port) is
-      process-global behind Mutex/Shared; each `Dispatch` provides
-      `PoolTasks`, runs the dispatch/relay body on its dispatcher
-      thread, and forks handlers inside a `scope` joined by the relay.
-      The unary deadline is armed as a scoped sleep-fork cancelling the
-      call token (streams exempt, as in godash). The reverse-response
-      path is a plain channel send on the dispatcher thread — it must
-      not require a pool fork, or a pool saturated with handler tasks
-      blocked in reverse calls could deadlock the reply.
-- [ ] **Embedding contract (decided, was the gate)**: spike + probe on
+      `request_port` stamping web-only. Invocation model (supervisor
+      actor, AGENTS.md §6): `RunCore`'s supervisor task owns all core
+      state (cancels, reversePending, inflight, streamingPaths, push
+      port, handler/entry-point hooks) in an inline `Mutex<CoreState>`
+      in its frame — no globals exist in Blood. Per `RpcRequest` job it
+      registers inflight/cancel state, forks the handler into its
+      never-exiting scope, and learns completion via an internal
+      channel (then joins the task and posts `Done`, mirroring godash's
+      generated `RPC` export). The unary deadline is a forked
+      sleep-and-cancel of the call token (streams exempt, as in
+      godash). Reverse responses are routed by the supervisor itself
+      (plain channel send) — never behind a pool fork, or blocked
+      reverse calls could deadlock the reply path. Phase 1 ships a
+      built-in echo handler (Ping/Feed/Push/Ask) as the default hook;
+      Phase 3 wiring replaces it with generated registrations.
+- [x] **Embedding contract (decided, was the gate)**: spike + probes on
       blood 0.0.25 proved: exports may only `need` extern services
       (`provide { PoolTasks }` inside the export body instead); foreign
       threads auto-register on first allocation, explicit
-      `blood_thread_enter/leave` in shim threads is belt-and-braces; no
-      detached `fork` exists outside `scope`, so the C dispatcher thread
-      above is mandatory. Contract recorded in AGENTS.md §6. Remaining
-      work is implementing the shim dispatcher + `Dispatch` entry.
-- [ ] Vertical smoke: Dart `Transport.unary` → `RPC` export → snapshot →
-      dispatcher thread → handler → `SendPointerAddress` response →
-      Done, on macOS. Assert the request container is freed right after
-      `RPC` returns while the handler still completes (snapshot
-      ownership). Then streams, push, reverse call.
+      `blood_thread_enter/leave` in the shim core thread is
+      belt-and-braces; no detached `fork` and no mutable globals exist,
+      and `Shared`/`Channel`/`Sink` handles cannot cross the extern
+      ABI — hence the single-core-thread + C job-queue supervisor
+      design (probe-verified end-to-end). Contract in AGENTS.md §6.
+- [x] Vertical smoke: Dart `Transport.unary` → `RPC` export → snapshot
+      → shim queue → supervisor → handler → `SendPointerAddress`
+      response → Done, on macOS (`tool/ffi_smoke.dart`, raw `dart:ffi`,
+      no Flutter needed). Assert the request container is freed right
+      after `RPC` returns while the handler still completes (snapshot
+      ownership). Then streams, port cancel, push, reverse call.
 
 ## Phase 2 — Hot path
 

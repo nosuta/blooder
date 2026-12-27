@@ -48,13 +48,13 @@ both allocates and frees, exactly as in godash. Hot-path buffers: Dart
 allocates, native only borrows during the call.
 
 Dispatcher snapshot: Dart frees the request container as soon as `RPC`
-returns, but the handler runs later on a dispatcher thread (§6). The shim
+returns, but handling happens later on the core thread (§6). The shim
 therefore snapshots the container bytes (C `malloc` + `memcpy`) inside the
-`RPC` export, before returning, and frees the snapshot only after `Dispatch`
-returns. Blood borrows the snapshot for the duration of `Dispatch` and
-copies anything it retains (path, payload). Note godash's `bridge.c` only
-*frees* — the alloc/copy helpers are blooder additions to the vendored shim,
-kept separate from the vendored code.
+`RPC` export, before returning, and owns the snapshot in its job queue
+until the supervisor has copied it out (`job_pop` frees it). Blood never
+retains shim pointers beyond the copy. Note godash's `bridge.c` only
+*frees* — the alloc/copy/queue helpers are blooder additions to the
+vendored shim, kept separate from the vendored code.
 
 ### 3. Unary calls are async; hot path stays synchronous
 
@@ -65,9 +65,9 @@ The packed hot path is the deliberate exception: synchronous, scalar-only,
 `@export`-shaped, a few µs per handler.
 
 Mechanism (§6): the `RPC` export itself must not parse or dispatch — it
-snapshots the request bytes and hands off to a C dispatcher thread, then
-returns immediately. Parsing, dispatch, and handler execution all happen
-on dispatcher/pool threads, never on the Dart platform thread.
+snapshots the request bytes into the shim job queue and returns
+immediately. Parsing, dispatch, and handler execution all happen on the
+core/pool threads, never on the Dart platform thread.
 
 ### 4. Envelope wire format is a compatibility boundary
 
@@ -97,20 +97,32 @@ without new evidence:
   per-thread lifecycle, and checks `blood_last_trap_code()` immediately
   after the entry returns (entries return zero on trap; the generated
   `--emit-header` declares both).
-- There is **no detached task spawn**: `fork` outside `scope { ... }` is a
-  compile error, so an export cannot start a handler and return. The C
-  shim therefore owns the threading:
-  - `RPC` (Dart platform thread): snapshot bytes, `pthread_create`, return.
-  - Dispatcher pthread: `blood_thread_enter()` → Blood-only `@export
-    Dispatch(port, ptr, len)` (blocks for the call's lifetime; unary or
-    stream) → trap-code check → `blood_thread_leave()` → free snapshot.
-  - Watchdog pthread: sleeps 5s, calls a Blood `Tick` export for the
-    slow-RPC scan (a scoped fork cannot outlive the call that created it).
-  - `Dispatch`/`Tick` are shim-internal exports; Dart never resolves them.
-- Thread-per-request, not a fixed pool: long-lived streams must not
-  exhaust a pool and block unary calls (the goroutine model). Revisit only
-  with benchmark evidence at the Phase 2 gate; `pthread_create` cost is
-  part of what that gate measures.
+- There is **no detached task spawn** and **no mutable global state**
+  (top-level values are `const`; `Shared`/`Channel`/`Sink` handles cannot
+  cross the extern-service ABI — all probe-verified on blood 0.0.25). So
+  an export cannot start a handler and return, and core state cannot live
+  in a Blood global. Instead the C shim owns exactly **one core thread**
+  (started by `InitializeDartAPI` via `pthread_once`) which calls the
+  shim-internal Blood `@export RunCore` once. `RunCore` provides
+  `PoolTasks` and runs a supervisor loop inside a scope that never exits:
+  the supervisor owns all `rpc` core state in its task frame (inline
+  `Mutex<CoreState>`), forks per-call handlers into that scope, and
+  learns of completions through a Blood-internal channel.
+  - `RPC` (Dart platform thread): thin extern forward — the shim
+    snapshots the container into its job queue and returns. No thread is
+    created per call; the queue is unbounded, so the platform thread
+    never blocks.
+  - Jobs cross C→Blood only as scalars + bytes (`job_peek` returns a
+    flat `@repr(C)` record; `job_copy` fills a Blood buffer; `job_pop`
+    frees the snapshot). The supervisor is the queue's sole consumer.
+  - The slow-RPC watchdog scan runs on job-queue timeout (5s), no extra
+    thread or `Tick` export needed.
+  - `RunCore` is shim-internal; Dart never resolves it.
+- Concurrency mirrors godash's goroutine model from the supervisor:
+  handling one job never blocks jobs behind it (handlers are forks), so
+  long-lived streams cannot starve unary calls. The enqueue path is a
+  mutex-protected queue append; revisit only with benchmark evidence at
+  the Phase 2 gate.
 - Responses may be posted from any Blood pool thread:
   `Dart_PostCObject_DL`/`Dart_CloseNativePort_DL` are dart_native_api
   symbols, documented any-thread safe in `dart_api_dl.h`.
@@ -120,6 +132,16 @@ without new evidence:
   allocates on that thread, the entry wrapper adopts it automatically.
 - Native-only: the web target (Phase 5) has no dispatcher threads —
   wasm is single-threaded and the JS host drives dispatch directly.
+- Supervisor channel discipline (smoke-verified, easy to get wrong):
+  a Blood `Channel` closes when its last `Sink` is released, losing
+  later signals — supervisor-held channels keep a keep-alive Sink for
+  the process lifetime. Reverse-call registrations are drained from
+  the inbox **after** dequeue (Register is sent before the Push, so
+  it is already queued when the reply job is dequeued; draining
+  before the queue peek races it). `Channel.is_closed()` blocked in
+  the supervisor loop with live sinks — the loop exits on an
+  iteration counter instead. Fork jobs cannot move-capture outer
+  locals; handler inputs travel through a Channel.
 
 ## Code generation pipeline (target)
 
@@ -162,12 +184,11 @@ Windows/Linux native were unsupported in godash and stay out of scope
 
 ## Status
 
-Phase 0 scaffold is in place: `package.blood` (toolchain pinned
-`0.0.25`), `main.blood` seed exports, vendored `csrc/` (incl. the Dart
-header closure), `scripts/wasm-env.sh` + `wasmwrap/clang`. `blood check`
-and `blood test` pass; macOS cdylib and both wasm cdylib targets build
-from the seed. The export ABI was previously verified end-to-end in a
-Blood spike (macOS cdylib / iOS staticlib / Android cdylib), and the
-embedding contract is decided (§6: C dispatcher threads, probe-verified
-on blood 0.0.25). Phase 1 (shim dispatcher + `dart_api`/`pb`/`rpc` cores)
-is next. See `docs/TODO.md`.
+Phase 1 native runtime core is in place: `dart_api` extern bindings,
+the C job queue + core thread (`csrc/bridge.c` extensions), hand-written
+`pb` envelope codec (byte-identical to godash MarshalVT goldens), and
+the supervisor `rpc` core with a built-in echo handler. `blood check`
+and `blood test` pass (9 tests); `tool/ffi_smoke.dart` passes the full
+vertical on macOS (init, unary with snapshot ownership, stream +
+cancel, push, reverse call); macOS/iOS/Android libraries build with
+the exact Dart symbols. Phase 2 (hot path) is next. See `docs/TODO.md`.

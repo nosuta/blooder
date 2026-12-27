@@ -1,8 +1,10 @@
-// Phase 0 seed: the export-ABI spike shape (BytesContainer @repr(C) plus
-// the four Dart-visible @exports), verified to produce the exact symbols
-// Dart resolves dynamically (see AGENTS.md §1). Phase 1 replaces the stub
-// bodies with the extern-service bindings and adds the shim-internal
-// Dispatch/Tick exports (AGENTS.md §6); the C symbols stay identical.
+// Dart-visible C ABI exports (AGENTS.md §1) plus the shim-internal
+// RunCore entry. All exports are thin forwards: InitializeDartAPI
+// initializes Dart API DL and starts the core thread; RPC snapshots
+// the request into the shim queue (the platform thread never parses
+// or dispatches); FreeBytesContainer frees through the C shim so the
+// allocating C allocator also frees. CalcService_Add is the Phase 0
+// hot-path shape proof; real hot exports arrive with Phase 2 codegen.
 namespace blooder
 
 @repr(C) @derive(Copy)
@@ -13,18 +15,27 @@ pub struct BytesContainer {
 
 @export("InitializeDartAPI")
 pub fn initialize_dart_api(api: Option<std.ffi.Ptr<u8>>) -> i64 {
-    if api.is_some() { 0 } else { -1 }
+    provide { blooder.dart_api.DartApi, blooder.dart_api.Shim } {
+        let rc = blooder.dart_api.DartApi.initialize_api_dl(api)
+        if rc == 0i64 {
+            blooder.dart_api.Shim.start_core()
+        }
+        rc
+    }
 }
 
 @export("RPC")
 pub fn rpc(port: i64, payload: Option<std.ffi.Ptr<BytesContainer>>) {
-    let _ = port
-    let _ = payload
+    provide { blooder.dart_api.Shim } {
+        blooder.dart_api.Shim.enqueue_rpc(port, payload)
+    }
 }
 
 @export("FreeBytesContainer")
 pub fn free_bytes_container(payload: Option<std.ffi.Ptr<BytesContainer>>) {
-    let _ = payload
+    provide { blooder.dart_api.Shim } {
+        blooder.dart_api.Shim.free_container(payload)
+    }
 }
 
 @export("CalcService_Add")
@@ -34,9 +45,20 @@ pub fn calc_add(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.Ptr<u8>>) -> 
     0
 }
 
+/// Shim-internal: runs on the single core thread for the process
+/// lifetime (AGENTS.md §6). Dart never resolves this symbol.
+@export("RunCore")
+pub fn run_core() {
+    provide { blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.PoolTasks, std.sys.Host } {
+        blooder.rpc.run_supervisor()
+    }
+}
+
 test "seed ABI shape: stub exports are callable with NULL pointers" {
+    // initialize_dart_api(NULL) is intentionally not called here: the
+    // real Dart_InitializeApiDL dereferences its argument. The Dart
+    // smoke tool (tool/ffi_smoke.dart) covers real initialization.
     let no_api: Option<std.ffi.Ptr<u8>> = .None
-    assert initialize_dart_api(no_api) == -1
     let no_container: Option<std.ffi.Ptr<BytesContainer>> = .None
     rpc(0, no_container)
     free_bytes_container(no_container)
