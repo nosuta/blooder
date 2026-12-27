@@ -3,8 +3,9 @@
 // initializes Dart API DL and starts the core thread; RPC snapshots
 // the request into the shim queue (the platform thread never parses
 // or dispatches); FreeBytesContainer frees through the C shim so the
-// allocating C allocator also frees. CalcService_Add is the Phase 0
-// hot-path shape proof; real hot exports arrive with Phase 2 codegen.
+// allocating C allocator also frees. CalcService_Add is the Phase 2
+// hot-path proof (packed i32 add); generated hot exports in app
+// packages follow the same shape (Phase 3 wiring).
 namespace blooder
 
 @repr(C) @derive(Copy)
@@ -39,17 +40,28 @@ pub fn free_bytes_container(payload: Option<std.ffi.Ptr<BytesContainer>>) {
 }
 
 @export("CalcService_Add")
-pub fn calc_add(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.Ptr<u8>>) -> i32 {
-    let _ = req
-    let _ = resp
-    0
+pub fn calc_add(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    provide { std.Unsafe } {
+        match (req, resp) {
+            (.Some(r), .Some(w)) => {
+                // Packed layout of AddRequest/AddResponse (Phase 2):
+                // a:i32@0, b:i32@4 -> sum:i32@0. Buffers are borrowed
+                // for this call only; nothing is retained.
+                let a = blooder.hotlayout.read_i32(r, 0u64)
+                let b = blooder.hotlayout.read_i32(r, 4u64)
+                blooder.hotlayout.write_i32(w, 0u64, a + b)
+                0
+            }
+            _ => 1,
+        }
+    }
 }
 
 /// Shim-internal: runs on the single core thread for the process
 /// lifetime (AGENTS.md §6). Dart never resolves this symbol.
 @export("RunCore")
 pub fn run_core() {
-    provide { blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.PoolTasks, std.sys.Host } {
+    provide { blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.PoolTasks, std.sys.Host, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
         blooder.rpc.run_supervisor()
     }
 }
@@ -59,8 +71,9 @@ test "seed ABI shape: stub exports are callable with NULL pointers" {
     // real Dart_InitializeApiDL dereferences its argument. The Dart
     // smoke tool (tool/ffi_smoke.dart) covers real initialization.
     let no_api: Option<std.ffi.Ptr<u8>> = .None
+    let no_resp: Option<std.ffi.MutPtr<u8>> = .None
     let no_container: Option<std.ffi.Ptr<BytesContainer>> = .None
     rpc(0, no_container)
     free_bytes_container(no_container)
-    assert calc_add(no_api, no_api) == 0
+    assert calc_add(no_api, no_resp) == 1
 }

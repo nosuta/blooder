@@ -1,0 +1,10 @@
+// CalcServer implements CalcServiceHandler. Add is a hot-path method:
+// on native it is reached through the packed-struct FFI export
+// (CalcService_Add); on web it goes through the protobuf envelope.
+namespace godashapp.rpc
+
+pub layer CalcServer: godashapp.pb.CalcServiceHandler {
+    fn add(req: godashapp.pb.AddRequest) -> godashapp.pb.AddResponse fails { blooder.rpc.RpcError } {
+        godashapp.pb.AddResponse { sum: req.a + req.b }
+    }
+}

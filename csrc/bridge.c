@@ -78,6 +78,7 @@ extern void RunCore(void);
 typedef struct GoDashJob
 {
     int64_t port;
+    uint8_t kind;
     uint8_t *data;
     uint64_t len;
     struct GoDashJob *next;
@@ -101,6 +102,7 @@ void GoDash_RpcEnqueue(int64_t port, const void *payload)
         return;
     }
     job->port = port;
+    job->kind = 0;
     job->len = (uint64_t)bc->size;
     job->data = (uint8_t *)malloc(job->len ? job->len : 1);
     if (job->data == NULL)
@@ -127,9 +129,35 @@ void GoDash_RpcEnqueue(int64_t port, const void *payload)
     pthread_mutex_unlock(&godash_mu);
 }
 
+void GoDash_EnqueueDone(int64_t port)
+{
+    GoDashJob *job = (GoDashJob *)malloc(sizeof(GoDashJob));
+    if (job == NULL)
+    {
+        return;
+    }
+    job->port = port;
+    job->kind = 1;
+    job->data = NULL;
+    job->len = 0;
+    job->next = NULL;
+    pthread_mutex_lock(&godash_mu);
+    if (godash_tail != NULL)
+    {
+        godash_tail->next = job;
+    }
+    else
+    {
+        godash_head = job;
+    }
+    godash_tail = job;
+    pthread_cond_signal(&godash_cv);
+    pthread_mutex_unlock(&godash_mu);
+}
+
 GoDashJobRecord GoDash_JobPeek(int64_t timeout_ms)
 {
-    GoDashJobRecord rec = {0, 0, 0};
+    GoDashJobRecord rec = {0, 0, 0, 0};
     pthread_mutex_lock(&godash_mu);
     if (godash_head == NULL && timeout_ms < 0)
     {
@@ -154,6 +182,7 @@ GoDashJobRecord GoDash_JobPeek(int64_t timeout_ms)
     if (godash_head != NULL)
     {
         rec.has = 1;
+        rec.kind = godash_head->kind;
         rec.port = godash_head->port;
         rec.len = godash_head->len;
     }

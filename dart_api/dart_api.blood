@@ -7,6 +7,8 @@ namespace blooder.dart_api
 @repr(C) @derive(Copy)
 pub struct JobRecord {
     has: u8,
+    /// 0 = RPC request, 1 = handler-done (see bridge.h).
+    kind: u8,
     port: i64,
     len: u64,
 }
@@ -26,6 +28,7 @@ shareable extern service DartApi {
 shareable extern service Shim {
     fn start_core() = "GoDash_StartCore"
     fn enqueue_rpc(port: i64, c: Option<std.ffi.Ptr<blooder.BytesContainer>>) = "GoDash_RpcEnqueue"
+    fn enqueue_done(port: i64) = "GoDash_EnqueueDone"
     fn free_container(c: Option<std.ffi.Ptr<blooder.BytesContainer>>) = "GoDash_FreeBytesContainer"
     fn job_peek(timeout_ms: i64) -> JobRecord = "GoDash_JobPeek"
     fn job_copy(mut out: [u8]) -> u64 = "GoDash_JobCopy"

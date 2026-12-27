@@ -92,7 +92,7 @@ pub struct Response {
 
 // --- wire helpers -----------------------------------------------------------
 
-priv fn put_varint(mut out: Vec<u8>, v: u64) {
+pub fn put_varint(mut out: Vec<u8>, v: u64) {
     let x = v
     loop (n: u64 = 0u64) {
         let b = x % 128u64
@@ -106,18 +106,18 @@ priv fn put_varint(mut out: Vec<u8>, v: u64) {
     }
 }
 
-priv fn put_tag(mut out: Vec<u8>, field: u64, wire: u64) {
+pub fn put_tag(mut out: Vec<u8>, field: u64, wire: u64) {
     put_varint(mut out, field * 8u64 + wire)
 }
 
-priv fn put_i64(mut out: Vec<u8>, field: u64, v: i64) {
+pub fn put_i64(mut out: Vec<u8>, field: u64, v: i64) {
     if v != 0i64 {
         put_tag(mut out, field, 0u64)
         put_varint(mut out, v.to_u64())
     }
 }
 
-priv fn put_i32(mut out: Vec<u8>, field: u64, v: i32) {
+pub fn put_i32(mut out: Vec<u8>, field: u64, v: i32) {
     if v != 0i32 {
         put_tag(mut out, field, 0u64)
         // Sign-extend like protobuf int32: negatives take 10 varint bytes.
@@ -125,7 +125,7 @@ priv fn put_i32(mut out: Vec<u8>, field: u64, v: i32) {
     }
 }
 
-priv fn put_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
+pub fn put_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
     if data.len() > 0u64 {
         put_tag(mut out, field, 2u64)
         put_varint(mut out, data.len())
@@ -133,7 +133,7 @@ priv fn put_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
     }
 }
 
-priv fn put_str(mut out: Vec<u8>, field: u64, s: str) {
+pub fn put_str(mut out: Vec<u8>, field: u64, s: str) {
     if s.len() > 0u64 {
         put_tag(mut out, field, 2u64)
         let bs = std.bytes.Bytes.new()
@@ -143,7 +143,7 @@ priv fn put_str(mut out: Vec<u8>, field: u64, s: str) {
     }
 }
 
-priv fn read_varint(data: [u8], mut pos: u64) -> u64 fails { std.Malformed } {
+pub fn read_varint(data: [u8], mut pos: u64) -> u64 fails { std.Malformed } {
     loop (shift: u64 = 0u64, acc: u64 = 0u64) {
         if pos >= data.len() {
             fail std.Malformed { at: pos }
@@ -164,12 +164,12 @@ priv fn read_varint(data: [u8], mut pos: u64) -> u64 fails { std.Malformed } {
     }
 }
 
-priv fn read_tag(data: [u8], mut pos: u64) -> (u64, u64) fails { std.Malformed } {
+pub fn read_tag(data: [u8], mut pos: u64) -> (u64, u64) fails { std.Malformed } {
     let tag = read_varint(data, mut pos)?
     (tag / 8u64, tag % 8u64)
 }
 
-priv fn read_len_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { std.Malformed } {
+pub fn read_len_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { std.Malformed } {
     let len = read_varint(data, mut pos)?
     if len > data.len() || pos + len > data.len() {
         fail std.Malformed { at: pos }
@@ -182,7 +182,7 @@ priv fn read_len_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { std.Malforme
     out
 }
 
-priv fn skip_field(data: [u8], mut pos: u64, wire: u64) fails { std.Malformed } {
+pub fn skip_field(data: [u8], mut pos: u64, wire: u64) fails { std.Malformed } {
     match wire {
         0u64 => {
             let _ = read_varint(data, mut pos)?
@@ -206,6 +206,192 @@ priv fn skip_field(data: [u8], mut pos: u64, wire: u64) fails { std.Malformed } 
         }
         _ => fail std.Malformed { at: pos },
     }
+}
+
+// --- extra wire helpers for generated message code (Phase 3) --------------
+// The put_*/read_* helpers above are pub so protoc-gen-blood-godash
+// output can share them instead of duplicating wire code per file.
+// put_* below always write the tag; generated marshal skips proto3
+// defaults for singular fields itself.
+
+pub fn put_bool(mut out: Vec<u8>, field: u64, v: bool) {
+    put_tag(mut out, field, 0u64)
+    put_varint(mut out, if v { 1u64 } else { 0u64 })
+}
+
+pub fn put_u32(mut out: Vec<u8>, field: u64, v: u32) {
+    put_tag(mut out, field, 0u64)
+    put_varint(mut out, v.to_u64())
+}
+
+pub fn put_u64(mut out: Vec<u8>, field: u64, v: u64) {
+    put_tag(mut out, field, 0u64)
+    put_varint(mut out, v)
+}
+
+pub fn put_sint32(mut out: Vec<u8>, field: u64, v: i32) {
+    // Zigzag with an arithmetic (sign-extending) right shift.
+    let u = v.to_i64().to_u64() % 4294967296u64
+    let mask: u64 = if v < 0i32 { 4294967295u64 } else { 0u64 }
+    let zz = ((u << 1u64) % 4294967296u64) ^ mask
+    put_tag(mut out, field, 0u64)
+    put_varint(mut out, zz)
+}
+
+pub fn put_sint64(mut out: Vec<u8>, field: u64, v: i64) {
+    let u = v.to_u64()
+    let mask: u64 = if v < 0i64 { 18446744073709551615u64 } else { 0u64 }
+    put_tag(mut out, field, 0u64)
+    put_varint(mut out, (u << 1u64) ^ mask)
+}
+
+pub fn read_sint32(data: [u8], mut pos: u64) -> i32 fails { std.Malformed } {
+    let zz = read_varint(data, mut pos)? % 4294967296u64
+    let mag = (zz / 2u64).to_i64()
+    if zz % 2u64 == 0u64 { mag.to_i32() } else { (-mag - 1i64).to_i32() }
+}
+
+pub fn read_sint64(data: [u8], mut pos: u64) -> i64 fails { std.Malformed } {
+    let zz = read_varint(data, mut pos)?
+    let mag = (zz / 2u64).to_i64()
+    if zz % 2u64 == 0u64 { mag } else { -mag - 1i64 }
+}
+
+pub fn append_fixed32(mut out: Vec<u8>, v: u32) {
+    let u = v.to_u64()
+    out.push((u % 256u64).to_u8())
+    out.push(((u / 256u64) % 256u64).to_u8())
+    out.push(((u / 65536u64) % 256u64).to_u8())
+    out.push(((u / 16777216u64) % 256u64).to_u8())
+}
+
+pub fn append_fixed64(mut out: Vec<u8>, v: u64) {
+    let u = v
+    loop (n: u64 = 0u64) {
+        if n >= 8u64 {
+            break
+        }
+        out.push((u % 256u64).to_u8())
+        u = u / 256u64
+        continue(n + 1u64)
+    }
+}
+
+pub fn put_fixed32(mut out: Vec<u8>, field: u64, v: u32) {
+    put_tag(mut out, field, 5u64)
+    append_fixed32(mut out, v)
+}
+
+pub fn put_fixed64(mut out: Vec<u8>, field: u64, v: u64) {
+    put_tag(mut out, field, 1u64)
+    append_fixed64(mut out, v)
+}
+
+pub fn sfixed32_bits(v: i32) -> u32 {
+    let u = v.to_i64().to_u64() % 4294967296u64
+    u.to_u32()
+}
+
+pub fn sfixed64_bits(v: i64) -> u64 {
+    v.to_u64()
+}
+
+pub fn put_sfixed32(mut out: Vec<u8>, field: u64, v: i32) {
+    put_fixed32(mut out, field, sfixed32_bits(v))
+}
+
+pub fn put_sfixed64(mut out: Vec<u8>, field: u64, v: i64) {
+    put_fixed64(mut out, field, sfixed64_bits(v))
+}
+
+pub fn read_sfixed32(data: [u8], mut pos: u64) -> i32 fails { std.Malformed } {
+    read_fixed32(data, mut pos)?.to_i32()
+}
+
+pub fn read_sfixed64(data: [u8], mut pos: u64) -> i64 fails { std.Malformed } {
+    read_fixed64(data, mut pos)?.to_i64()
+}
+
+pub fn zigzag32(v: i32) -> u64 {
+    let u = v.to_i64().to_u64() % 4294967296u64
+    let mask: u64 = if v < 0i32 { 4294967295u64 } else { 0u64 }
+    ((u << 1u64) % 4294967296u64) ^ mask
+}
+
+pub fn zigzag64(v: i64) -> u64 {
+    let mask: u64 = if v < 0i64 { 18446744073709551615u64 } else { 0u64 }
+    (v.to_u64() << 1u64) ^ mask
+}
+
+pub fn read_fixed32(data: [u8], mut pos: u64) -> u32 fails { std.Malformed } {
+    if pos + 4u64 > data.len() {
+        fail std.Malformed { at: pos }
+    }
+    let v = data[pos].to_u64() + data[pos + 1u64].to_u64() * 256u64 +
+        data[pos + 2u64].to_u64() * 65536u64 + data[pos + 3u64].to_u64() * 16777216u64
+    pos = pos + 4u64
+    v.to_u32()
+}
+
+pub fn read_fixed64(data: [u8], mut pos: u64) -> u64 fails { std.Malformed } {
+    if pos + 8u64 > data.len() {
+        fail std.Malformed { at: pos }
+    }
+    let lo = read_fixed32(data, mut pos)?.to_u64()
+    let hi = read_fixed32(data, mut pos)?.to_u64()
+    lo + hi * 4294967296u64
+}
+
+/// IEEE-754 bits via bind.Pack, which stores f32/f64 as raw
+/// little-endian bits (verified against 1.5f32/2.5f64 patterns).
+pub fn f32_to_bits(v: f32) -> u32 {
+    let empty: Vec<u8> = []
+    let bb = empty.into_buf()
+    v.pack(mut bb)
+    let p: u64 = 0
+    read_fixed32(bb.view_of(), mut p) catch { _ => 0u32 }
+}
+
+pub fn f64_to_bits(v: f64) -> u64 {
+    let empty: Vec<u8> = []
+    let bb = empty.into_buf()
+    v.pack(mut bb)
+    let p: u64 = 0
+    read_fixed64(bb.view_of(), mut p) catch { _ => 0u64 }
+}
+
+pub fn f32_from_bits(bits: u32) -> f32 fails { std.Malformed } {
+    let raw: Vec<u8> = Vec.filled(4u64, 0u8)
+    let u = bits.to_u64()
+    raw[0] = (u % 256u64).to_u8()
+    raw[1] = ((u / 256u64) % 256u64).to_u8()
+    raw[2] = ((u / 65536u64) % 256u64).to_u8()
+    raw[3] = ((u / 16777216u64) % 256u64).to_u8()
+    let r = bind.reader(raw.view_of()) catch { _ => fail std.Malformed { at: 0u64 } }
+    bind.Pack.unpack(raw.view_of(), mut r)?
+}
+
+pub fn f64_from_bits(bits: u64) -> f64 fails { std.Malformed } {
+    let raw: Vec<u8> = Vec.filled(8u64, 0u8)
+    let u = bits
+    loop (n: u64 = 0u64) {
+        if n >= 8u64 {
+            break
+        }
+        raw[n] = (u % 256u64).to_u8()
+        u = u / 256u64
+        continue(n + 1u64)
+    }
+    let r = bind.reader(raw.view_of()) catch { _ => fail std.Malformed { at: 0u64 } }
+    bind.Pack.unpack(raw.view_of(), mut r)?
+}
+
+pub fn put_f32(mut out: Vec<u8>, field: u64, v: f32) {
+    put_fixed32(mut out, field, f32_to_bits(v))
+}
+
+pub fn put_f64(mut out: Vec<u8>, field: u64, v: f64) {
+    put_fixed64(mut out, field, f64_to_bits(v))
 }
 
 // --- marshal (encode) -------------------------------------------------------
@@ -270,7 +456,7 @@ pub fn Push.marshal(e: Push) -> Vec<u8> {
     out
 }
 
-priv fn put_len_msg(mut out: Vec<u8>, field: u64, body: Vec<u8>) {
+pub fn put_len_msg(mut out: Vec<u8>, field: u64, body: Vec<u8>) {
     put_tag(mut out, field, 2u64)
     put_varint(mut out, body.len())
     out.push_bytes(body.view_of())
@@ -685,4 +871,86 @@ test "pb robustness: malformed inputs fail, never trap" {
     let empty_req = Request { port: 0, kind: .None }
     let empty_bytes: Vec<u8> = []
     assert req_or_fallback(empty_bytes.view_of(), Request { port: -1, kind: .None }) == empty_req
+}
+
+priv fn sint32_or(data: [u8], fallback: i32) -> i32 {
+    let p: u64 = 1
+    read_sint32(data, mut p) catch { _ => fallback }
+}
+
+priv fn sint64_or(data: [u8], fallback: i64) -> i64 {
+    let p: u64 = 1
+    read_sint64(data, mut p) catch { _ => fallback }
+}
+
+priv fn fixed32_or(data: [u8], fallback: u32) -> u32 {
+    let p: u64 = 1
+    read_fixed32(data, mut p) catch { _ => fallback }
+}
+
+priv fn fixed64_or(data: [u8], fallback: u64) -> u64 {
+    let p: u64 = 1
+    read_fixed64(data, mut p) catch { _ => fallback }
+}
+
+priv fn f32_or(bits: u32, fallback: f32) -> f32 {
+    f32_from_bits(bits) catch { _ => fallback }
+}
+
+priv fn f64_or(bits: u64, fallback: f64) -> f64 {
+    f64_from_bits(bits) catch { _ => fallback }
+}
+
+priv fn fixed32_fails(data: [u8]) -> bool {
+    let p: u64 = 0
+    read_fixed32(data, mut p) catch { _ => return true }
+    false
+}
+
+test "pb wire helpers: sint zigzag, fixed and float bits round-trip" {
+    let out1: Vec<u8> = []
+    put_sint32(mut out1, 1u64, -2i32)
+    // tag 0x08, zigzag(-2)=3
+    assert out1 == [8u8, 3u8]
+    assert sint32_or(out1.view_of(), 999i32) == -2i32
+
+    let out2: Vec<u8> = []
+    put_sint64(mut out2, 1u64, -1i64)
+    assert out2 == [8u8, 1u8]
+    assert sint64_or(out2.view_of(), 999i64) == -1i64
+
+    let out3: Vec<u8> = []
+    put_fixed32(mut out3, 2u64, 0x01020304u32)
+    // tag (2<<3|5)=0x15, then 04 03 02 01 LE
+    assert out3 == [21u8, 4u8, 3u8, 2u8, 1u8]
+    assert fixed32_or(out3.view_of(), 0u32) == 0x01020304u32
+
+    let out4: Vec<u8> = []
+    put_f64(mut out4, 1u64, 2.5f64)
+    let back = fixed64_or(out4.view_of(), 0u64)
+    assert f64_or(back, 0.0f64) == 2.5f64
+
+    assert f32_to_bits(1.5f32) == 0x3fc00000u32
+    assert f32_or(0x3fc00000u32, 0.0f32) == 1.5f32
+    assert f64_to_bits(2.5f64) == 0x4004000000000000u64
+
+    let out5: Vec<u8> = []
+    put_sfixed32(mut out5, 1u64, -2i32)
+    let p5: u64 = 1
+    let sf32 = read_sfixed32(out5.view_of(), mut p5) catch { _ => 999i32 }
+    assert sf32 == -2i32
+
+    let out6: Vec<u8> = []
+    put_sfixed64(mut out6, 1u64, -3i64)
+    let p6: u64 = 1
+    let sf64 = read_sfixed64(out6.view_of(), mut p6) catch { _ => 999i64 }
+    assert sf64 == -3i64
+
+    assert zigzag32(-2i32) == 3u64
+    assert zigzag64(-1i64) == 1u64
+}
+
+test "pb wire helpers: fixed32 truncated fails" {
+    let short: Vec<u8> = [1u8, 2u8]
+    assert fixed32_fails(short.view_of())
 }

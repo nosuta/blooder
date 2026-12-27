@@ -1,0 +1,320 @@
+// gen-blood-wiring generates the godash-owned Blood wiring files for
+// an application package: main.blood (native exports + RunCore),
+// rpc/handler.blood (dispatcher layer) and a default
+// rpc/entrypoint.blood (only when missing, so user customisations
+// survive). It mirrors ../godash/cmd/godash/wiring_gen.go, scanning
+// the protoc-gen-blood-godash output in pb/ instead of .godash.go.
+//
+// Usage: gen-blood-wiring <projectRoot>
+//
+// Conventions the generated code relies on (documented in the
+// template README):
+//   - app package name comes from package.blood
+//   - generated pb code lives in pb/ (namespace <app>.pb)
+//   - user handler layers live in rpc/ (namespace <app>.rpc) and are
+//     named <Service>Server (EchoService -> EchoServer), implementing
+//     the generated <Service>Handler services
+//   - the entry-point layer is rpc.EntryPointLive implementing
+//     blooder.rpc.EntryPoint
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+type serviceInfo struct {
+	HandlerService string // e.g. EchoServiceHandler
+	DispatchFn     string // e.g. dispatch_echo_service
+	ServerLayer    string // e.g. EchoServer (in <app>.rpc)
+}
+
+type hotInfo struct {
+	Export  string // e.g. CalcService_Add
+	Fn      string // e.g. hot_calc_service_add (in <app>.pb)
+	Handler string // e.g. CalcServiceHandler
+	Server  string // e.g. CalcServer (in <app>.rpc)
+}
+
+type project struct {
+	root            string
+	appName         string
+	services        []serviceInfo
+	streamingPaths  []string
+	hot             []hotInfo
+	packageBlood    string // raw package.blood content
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: gen-blood-wiring <projectRoot>")
+		os.Exit(2)
+	}
+	if err := run(os.Args[1]); err != nil {
+		fmt.Fprintln(os.Stderr, "gen-blood-wiring:", err)
+		os.Exit(1)
+	}
+}
+
+func run(root string) error {
+	proj, err := scanProject(root)
+	if err != nil {
+		return err
+	}
+	if err := proj.checkSymbols(); err != nil {
+		return err
+	}
+	files := map[string]string{
+		"main.blood":          proj.renderMain(),
+		"rpc/handler.blood":   proj.renderHandler(),
+	}
+	// Entry point default: only when missing (user-owned thereafter).
+	entryPath := filepath.Join(root, "rpc", "entrypoint.blood")
+	if _, err := os.Stat(entryPath); os.IsNotExist(err) {
+		files["rpc/entrypoint.blood"] = proj.renderDefaultEntrypoint()
+	}
+	for rel, content := range files {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var (
+	handlerServiceRe = regexp.MustCompile(`pub (?:shareable )?service (\w+Handler)\s*\{`)
+	dispatchFnRe     = regexp.MustCompile(`pub fn (dispatch_\w+)\(`)
+	streamingPathRe  = regexp.MustCompile(`// blooder:streaming-path (\S+)`)
+	hotExportRe      = regexp.MustCompile(`// blooder:hot-export (\S+) (\S+) (\S+)`)
+	packageNameRe    = regexp.MustCompile(`name:\s*"([^"]+)"`)
+)
+
+func scanProject(root string) (*project, error) {
+	p := &project{root: root}
+	pkgPath := filepath.Join(root, "package.blood")
+	data, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return nil, err
+	}
+	p.packageBlood = string(data)
+	m := packageNameRe.FindStringSubmatch(p.packageBlood)
+	if m == nil {
+		return nil, fmt.Errorf("no package name in %s", pkgPath)
+	}
+	p.appName = m[1]
+
+	pbDir := filepath.Join(root, "pb")
+	godashFiles, _ := filepath.Glob(filepath.Join(pbDir, "*.godash.blood"))
+	sort.Strings(godashFiles)
+	seenSvc := map[string]bool{}
+	for _, path := range godashFiles {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		text := string(content)
+		dispatchers := map[string]bool{}
+		for _, dm := range dispatchFnRe.FindAllStringSubmatch(text, -1) {
+			dispatchers[dm[1]] = true
+		}
+		for _, sm := range handlerServiceRe.FindAllStringSubmatch(text, -1) {
+			handler := sm[1]
+			if seenSvc[handler] {
+				continue
+			}
+			seenSvc[handler] = true
+			svcName := strings.TrimSuffix(handler, "Handler")
+			dispatch := "dispatch_" + snake(svcName)
+			if !dispatchers[dispatch] {
+				return nil, fmt.Errorf("%s: handler service %s has no %s dispatcher (regenerate with protoc-gen-blood-godash)", path, handler, dispatch)
+			}
+			p.services = append(p.services, serviceInfo{
+				HandlerService: handler,
+				DispatchFn:     dispatch,
+				ServerLayer:    serverLayerName(svcName),
+			})
+		}
+		for _, pm := range streamingPathRe.FindAllStringSubmatch(text, -1) {
+			p.streamingPaths = append(p.streamingPaths, pm[1])
+		}
+	}
+	sort.Strings(p.streamingPaths)
+
+	hotFiles, _ := filepath.Glob(filepath.Join(pbDir, "*.hot.blood"))
+	sort.Strings(hotFiles)
+	seenHot := map[string]bool{}
+	for _, path := range hotFiles {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		for _, hm := range hotExportRe.FindAllStringSubmatch(string(content), -1) {
+			export, fn, handler := hm[1], hm[2], hm[3]
+			if seenHot[export] {
+				continue
+			}
+			seenHot[export] = true
+			svcName := strings.TrimSuffix(handler, "Handler")
+			p.hot = append(p.hot, hotInfo{
+				Export:  export,
+				Fn:      fn,
+				Handler: handler,
+				Server:  serverLayerName(svcName),
+			})
+		}
+	}
+	sort.Slice(p.hot, func(i, j int) bool { return p.hot[i].Export < p.hot[j].Export })
+	return p, nil
+}
+
+// serverLayerName derives the conventional user layer name:
+// EchoService -> EchoServer, CounterService -> CounterServer.
+func serverLayerName(svcName string) string {
+	return strings.TrimSuffix(svcName, "Service") + "Server"
+}
+
+// snake mirrors the plugin's CamelCase -> snake_case conversion.
+func snake(s string) string {
+	s = strings.ReplaceAll(s, "_", "")
+	var b strings.Builder
+	for i, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			if i > 0 {
+				b.WriteByte('_')
+			}
+			b.WriteRune(r - 'A' + 'a')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// checkSymbols verifies package.blood's ffi.symbols list contains a
+// name for every hot export, so the cdylib build exports them.
+func (p *project) checkSymbols() error {
+	var missing []string
+	for _, h := range p.hot {
+		if !strings.Contains(p.packageBlood, `"`+h.Export+`"`) {
+			missing = append(missing, h.Export)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("package.blood ffi.symbols is missing hot export(s) %s; add them to the symbols list", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func (p *project) renderHandler() string {
+	var b strings.Builder
+	b.WriteString("// Code generated by gen-blood-wiring. DO NOT EDIT.\n\n")
+	fmt.Fprintf(&b, "namespace %s.rpc\n\n", p.appName)
+	b.WriteString("// AppHandlerLive is the blooder.rpc.Handler layer: it tries each\n")
+	b.WriteString("// generated dispatcher in order and posts 404 when none matches.\n")
+	var needs []string
+	needs = append(needs, "blooder.dart_api.DartApi", "std.tasks.Tasks")
+	for _, s := range p.services {
+		needs = append(needs, fmt.Sprintf("%s.pb.%s", p.appName, s.HandlerService))
+	}
+	fmt.Fprintf(&b, "pub layer AppHandlerLive: blooder.rpc.Handler needs { %s } {\n", strings.Join(needs, ", "))
+	b.WriteString("    fn handle(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, move poster: blooder.rpc.Poster) {\n")
+	for _, s := range p.services {
+		fmt.Fprintf(&b, "        if %s.pb.%s(ctx, src, req, poster) {\n            poster.finish()\n            return\n        }\n", p.appName, s.DispatchFn)
+	}
+	b.WriteString("        poster.emit(blooder.rpc.error_response(404, \"unknown path\"))\n")
+	b.WriteString("        poster.finish()\n    }\n}\n")
+	return b.String()
+}
+
+func (p *project) renderMain() string {
+	var b strings.Builder
+	b.WriteString("// Code generated by gen-blood-wiring. DO NOT EDIT.\n\n")
+	fmt.Fprintf(&b, "namespace %s\n\n", p.appName)
+	b.WriteString(`@export("InitializeDartAPI")
+pub fn initialize_dart_api(api: Option<std.ffi.Ptr<u8>>) -> i64 {
+    provide { blooder.dart_api.DartApi, blooder.dart_api.Shim } {
+        let rc = blooder.dart_api.DartApi.initialize_api_dl(api)
+        if rc == 0i64 {
+            blooder.dart_api.Shim.start_core()
+        }
+        rc
+    }
+}
+
+@export("RPC")
+pub fn rpc(port: i64, payload: Option<std.ffi.Ptr<blooder.BytesContainer>>) {
+    provide { blooder.dart_api.Shim } {
+        blooder.dart_api.Shim.enqueue_rpc(port, payload)
+    }
+}
+
+@export("FreeBytesContainer")
+pub fn free_bytes_container(payload: Option<std.ffi.Ptr<blooder.BytesContainer>>) {
+    provide { blooder.dart_api.Shim } {
+        blooder.dart_api.Shim.free_container(payload)
+    }
+}
+
+`)
+	// RunCore: provide user layers + handler + entry point.
+	var provides []string
+	provides = append(provides,
+		"blooder.dart_api.DartApi",
+		"blooder.dart_api.Shim",
+		"std.tasks.PoolTasks",
+		"std.sys.Host",
+		fmt.Sprintf("%s.rpc.AppHandlerLive", p.appName),
+		fmt.Sprintf("%s.rpc.EntryPointLive", p.appName),
+	)
+	seenServer := map[string]bool{}
+	for _, s := range p.services {
+		if !seenServer[s.ServerLayer] {
+			seenServer[s.ServerLayer] = true
+			provides = append(provides, fmt.Sprintf("%s.rpc.%s", p.appName, s.ServerLayer))
+		}
+	}
+	b.WriteString(`/// Shim-internal: runs on the single core thread for the process
+/// lifetime (blooder AGENTS.md §6). Dart never resolves this symbol.
+@export("RunCore")
+pub fn run_core() {
+`)
+	fmt.Fprintf(&b, "    provide { %s } {\n", strings.Join(provides, ", "))
+	var quoted []string
+	for _, path := range p.streamingPaths {
+		quoted = append(quoted, fmt.Sprintf("%q", path))
+	}
+	fmt.Fprintf(&b, "        blooder.rpc.run_supervisor_with([%s])\n", strings.Join(quoted, ", "))
+	b.WriteString("    }\n}\n")
+
+	for _, h := range p.hot {
+		fnName := "export_" + snake(h.Export)
+		fmt.Fprintf(&b, "\n@export(%q)\npub fn %s(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.MutPtr<u8>>) -> i32 {\n", h.Export, fnName)
+		fmt.Fprintf(&b, "    provide { %s.rpc.%s, std.Unsafe } {\n        %s.pb.%s(req, resp)\n    }\n}\n", p.appName, h.Server, p.appName, h.Fn)
+	}
+	return b.String()
+}
+
+func (p *project) renderDefaultEntrypoint() string {
+	return fmt.Sprintf(`// Code generated by gen-blood-wiring (default no-op). Edit to add
+// your app initialisation; the wiring generator will not overwrite
+// this file once it exists.
+
+namespace %s.rpc
+
+/// Default entry point: no app state. Replace open() to initialise
+/// (database path + app encryption key arrive from the Dart Init).
+pub layer EntryPointLive: blooder.rpc.EntryPoint {
+    fn open(_db_path: str, _key: str) -> bool {
+        false
+    }
+}
+`, p.appName)
+}

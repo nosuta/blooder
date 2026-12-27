@@ -138,7 +138,12 @@ without new evidence:
   the process lifetime. Reverse-call registrations are drained from
   the inbox **after** dequeue (Register is sent before the Push, so
   it is already queued when the reply job is dequeued; draining
-  before the queue peek races it). `Channel.is_closed()` blocked in
+  before the queue peek races it). Handler completions are
+  forwarded back into the C queue as kind=1 done jobs
+  (`GoDash_EnqueueDone`, supervisor watcher task): draining the
+  done channel only after `job_peek` returns made Done wait up to
+  the 5s watchdog tick (measured 5s envelope p50); the tick now
+  only drives watchdog/deadline scans. `Channel.is_closed()` blocked in
   the supervisor loop with live sinks — the loop exits on an
   iteration counter instead. Fork jobs cannot move-capture outer
   locals; handler inputs travel through a Channel.
@@ -147,9 +152,9 @@ without new evidence:
 
 | tool | output |
 |---|---|
-| `protoc-gen-blood-godash` (new) | `<file>.godash.blood` handler/service + dispatcher, `<file>.hot.blood` packed path |
+| `protoc-gen-blood-godash` | `<file>.godash.blood` handler/service + dispatcher, `<file>.hot.blood` packed path |
 | `protoc-gen-dart-godash` | Dart client (initially reused from ../godash; port last) |
-| blooder `prepare` wiring | `blood/main*.blood`, dispatcher wiring, `version.dart` |
+| `gen-blood-wiring` (+ `scripts/gen_proto.sh`) | app `main.blood`, `rpc/handler.blood`, dispatcher wiring; `scripts/gen_version.sh` for `version.dart` |
 
 Generated Blood handlers replace Go `*_server.go` — this is a breaking
 change for backend authors and gets a major version bump. The Dart client
@@ -188,7 +193,26 @@ Phase 1 native runtime core is in place: `dart_api` extern bindings,
 the C job queue + core thread (`csrc/bridge.c` extensions), hand-written
 `pb` envelope codec (byte-identical to godash MarshalVT goldens), and
 the supervisor `rpc` core with a built-in echo handler. `blood check`
-and `blood test` pass (9 tests); `tool/ffi_smoke.dart` passes the full
+and `blood test` pass (19 tests); `tool/ffi_smoke.dart` passes the full
 vertical on macOS (init, unary with snapshot ownership, stream +
 cancel, push, reverse call); macOS/iOS/Android libraries build with
-the exact Dart symbols. Phase 2 (hot path) is next. See `docs/TODO.md`.
+the exact Dart symbols.
+
+Phases 2–4 are in place since 2026-12-28: hot path (`hotlayout/`
+packed-layout port + pointer accessors, `CalcService_Add`,
+`tool/hot_bench.dart`, `benchmark/RESULTS.md` — hot mean 0.15µs,
+envelope p50 38µs on macOS arm64; handler completions re-enter the
+shim queue as kind=1 done jobs so Done never waits for the 5s tick).
+Codegen: Go plugin `cmd/protoc-gen-blood-godash` (message
+marshal/unmarshal via `blooder.pb` helpers, handler services,
+dispatchers, reverse callers, push helpers, `<file>.hot.blood`),
+wiring generator `cmd/gen-blood-wiring` (`main.blood`,
+`rpc/handler.blood`, default `rpc/entrypoint.blood`); dispatch goes
+through the shareable `blooder.rpc.Handler` / `EntryPoint` services
+(the echo stub is `EchoHandlerLive`). Build pipeline (hybrid):
+`scripts/build_native.sh` (macOS/iOS/iOS-sim/Android verified),
+`scripts/gen_proto.sh`, `scripts/gen_version.sh` (godash
+`gen_go_build_version` port); template app `_template/_blood`
+(echo/stream/hot/counter — counter in-memory, `bsqlite` swap-in
+documented) verified end-to-end via `tool/template_smoke.dart` in a
+temp workspace. Phase 5 (web) is next. See `docs/TODO.md`.

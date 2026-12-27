@@ -1,0 +1,32 @@
+// CounterServer implements CounterServiceHandler.
+//
+// NOTE: this template keeps the counter in memory (a Mutex in the
+// layer state). The godash template persists it in SQLite; to do the
+// same in Blood, replace CounterState with a bsqlite-backed layer
+// (open the db_path passed to EntryPointLive in entrypoint.blood)
+// without changing the generated handler signatures.
+namespace godashapp.rpc
+
+pub struct CounterState {
+    value: i64 = 0,
+}
+
+pub fn CounterState.add_delta(mut s: CounterState, delta: i64) -> i64 {
+    s.value = s.value + delta
+    s.value
+}
+
+pub layer CounterServer: godashapp.pb.CounterServiceHandler {
+    let state: std.sync.Mutex<CounterState> = std.sync.Mutex.new(CounterState { value: 0 })
+
+    fn increment(req: godashapp.pb.IncrementRequest) -> godashapp.pb.CounterResponse fails { blooder.rpc.RpcError } {
+        let delta: i64 = if req.delta == 0i32 { 1i64 } else { req.delta.to_i64() }
+        let value = state.with { mut s => s.add_delta(delta) }
+        godashapp.pb.CounterResponse { value: value }
+    }
+
+    fn get(_req: godashapp.pb.GetCounterRequest) -> godashapp.pb.CounterResponse fails { blooder.rpc.RpcError } {
+        let value = state.with { mut s => s.value }
+        godashapp.pb.CounterResponse { value: value }
+    }
+}

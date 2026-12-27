@@ -56,6 +56,16 @@ pub fn Poster.emit(p: Poster, resp: blooder.pb.Response) needs { blooder.dart_ap
     }
 }
 
+/// Emits one RpcResponse frame with an already-marshaled payload.
+/// Generated streaming dispatchers hand the Poster to the service
+/// handler, which emits each frame through here (godash's
+/// chan<- *core.Response shaped as a value instead of a channel).
+pub fn Poster.emit_payload(p: Poster, move payload: Vec<u8>) needs { blooder.dart_api.DartApi } {
+    p.emit(blooder.pb.Response {
+        kind: .RpcResponse(blooder.pb.RpcResponse { payload: payload }),
+    })
+}
+
 pub struct Inflight {
     kind: str = "",
     path: str = "",
@@ -98,6 +108,37 @@ pub struct Ctx {
     push_port: std.sync.Shared<std.sync.Atomic<i64>>,
     reverse_next: std.sync.Shared<std.sync.Atomic<i64>>,
     inbox: std.sync.Sink<CoreMsg>,
+}
+
+/// Error returned by generated unary handlers (Phase 3 dispatchers
+/// translate it to an envelope Error, mirroring godash's 500 path).
+pub struct RpcError {
+    code: i32 = 0,
+    message: str = "",
+}
+
+/// The dispatcher boundary the supervisor calls per RpcRequest.
+/// Generated code provides a layer that routes by path to the app's
+/// service handlers; blooder's built-in echo layer
+/// (EchoHandlerLive) is the default for the bare runtime library.
+/// Shareable because handler tasks run on pool threads.
+pub shareable service Handler {
+    fn handle(ctx: Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, move poster: Poster)
+}
+
+/// App initialisation hook (godash's EntryPoint): called by the
+/// supervisor on Init with the per-platform database path and the
+/// app encryption key. Returning false posts Error(500) before Done.
+pub service EntryPoint {
+    fn open(db_path: str, key: str) -> bool
+}
+
+/// Default entry point for the bare runtime library: no app state,
+/// so Init reports failure (the Phase 1 smoke-visible behavior).
+pub layer NoopEntryPoint: EntryPoint {
+    fn open(_db_path: str, _key: str) -> bool {
+        false
+    }
 }
 
 @derive(Eq)
@@ -191,7 +232,7 @@ priv fn request_meta(req: blooder.pb.Request) -> (str, str) {
     }
 }
 
-priv fn error_response(code: i32, message: str) -> blooder.pb.Response {
+pub fn error_response(code: i32, message: str) -> blooder.pb.Response {
     blooder.pb.Response {
         kind: .Error(blooder.pb.Error { code: code, message: message.clone() }),
     }
@@ -286,15 +327,14 @@ priv fn bytes_of(s: str) -> Vec<u8> {
     out
 }
 
-priv fn no_entry_point(_db_path: str, _key: str) -> bool {
-    false
-}
+
 
 /// Phase 1 default handler (echo stub): Ping echoes the payload, Feed
 /// frames `frame-N`, Push a tick to the push port, Ask reverse-calls
-/// Dart. Phase 3 generated wiring passes real service handlers into
-/// the supervisor composition in place of this stub.
-pub fn echo_handler(ctx: Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, move poster: Poster) needs { blooder.dart_api.DartApi, std.tasks.Tasks } {
+/// Dart. App packages replace it by providing their generated
+/// dispatcher layer (Phase 3) instead of EchoHandlerLive.
+pub layer EchoHandlerLive: Handler needs { blooder.dart_api.DartApi, std.tasks.Tasks } {
+    fn handle(ctx: Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, move poster: Poster) {
     match req.path {
         "/echo.Echo/Ping" => poster.emit(blooder.pb.Response {
             kind: .RpcResponse(blooder.pb.RpcResponse { payload: req.payload.clone() }),
@@ -333,6 +373,7 @@ pub fn echo_handler(ctx: Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRe
         _ => poster.emit(error_response(404, "unknown path")),
     }
     poster.finish()
+    }
 }
 
 priv fn unregister(state: std.sync.Shared<std.sync.Mutex<CoreState>>, port: i64) {
@@ -348,7 +389,7 @@ priv fn unregister(state: std.sync.Shared<std.sync.Mutex<CoreState>>, port: i64)
 /// RpcRequest returns a SpawnPlan for the supervisor to execute.
 /// Parse failures post Error and no Done (mirrors godash's generated
 /// RPC export).
-pub fn handle_job(state: std.sync.Shared<std.sync.Mutex<CoreState>>, push_port: std.sync.Shared<std.sync.Atomic<i64>>, data: [u8], move poster: Poster, entry_point: fn(str, str) -> bool) -> SpawnPlan needs { blooder.dart_api.DartApi } {
+pub fn handle_job(state: std.sync.Shared<std.sync.Mutex<CoreState>>, push_port: std.sync.Shared<std.sync.Atomic<i64>>, data: [u8], move poster: Poster) -> SpawnPlan needs { blooder.dart_api.DartApi, EntryPoint } {
     let req = blooder.pb.Request.unmarshal(data) catch {
         _ => {
             poster.emit(error_response(0, "malformed envelope"))
@@ -377,7 +418,7 @@ pub fn handle_job(state: std.sync.Shared<std.sync.Mutex<CoreState>>, push_port: 
                 "/database.db"
             }
             atomic_set(push_port, init.push_port)
-            if !entry_point(db_path, init.app_encryption_key) {
+            if !EntryPoint.open(db_path, init.app_encryption_key) {
                 poster.emit(error_response(500, "entry point failed"))
             }
             poster.finish()
@@ -492,13 +533,13 @@ priv fn log_slow(info: SlowInfo) needs { std.sys.Stdio } {
 /// the handler, then signals completion. The done sink travels
 /// inside the input so the supervisor's done channel is never
 /// captured by a fork.
-priv fn run_handler(ctx: Ctx, move input: HandlerInput) needs { blooder.dart_api.DartApi, std.tasks.Tasks } {
+priv fn run_handler(ctx: Ctx, move input: HandlerInput) needs { Handler, blooder.dart_api.DartApi, std.tasks.Tasks } {
     let HandlerInput { port, src, req, poster, done_sink } = input
     match move src {
         .Some(s2) => match move req {
             .Some(r) => match move poster {
                 .Some(p2) => {
-                    echo_handler(ctx, s2, r, p2)
+                    Handler.handle(ctx, s2, r, move p2)
                     s2.close()
                 }
                 .None => s2.close(),
@@ -537,8 +578,23 @@ priv fn run_handler(ctx: Ctx, move input: HandlerInput) needs { blooder.dart_api
 /// (5s timeout doubles as the watchdog/deadline tick) and never
 /// returns on success paths — it runs for the process lifetime
 /// inside RunCore's scope, which keeps handler scopes alive.
-pub fn run_supervisor() needs { blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+pub fn run_supervisor() needs { Handler, EntryPoint, blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+    run_supervisor_inner([])
+}
+
+/// Supervisor entry for generated app wiring (Phase 3): additionally
+/// registers the app's server-streaming paths so the watchdog scan
+/// exempts them from the unary deadline. The app's EntryPoint layer
+/// is provided alongside Handler by the wiring's RunCore.
+pub fn run_supervisor_with(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+    run_supervisor_inner(move streaming_paths)
+}
+
+priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
     let core = std.sync.Shared.new_mutex(CoreState.new())
+    for path in move streaming_paths {
+        register_streaming_path(core, path)
+    }
     let push_port = std.sync.Shared.new_atomic(0i64)
     let reverse_next = std.sync.Shared.new_atomic(0i64)
     let inbox_ch: std.sync.Channel<CoreMsg> = std.sync.Channel.unbounded()
@@ -549,11 +605,31 @@ pub fn run_supervisor() needs { blooder.dart_api.DartApi, blooder.dart_api.Shim,
         reverse_next: reverse_next.share(),
         inbox: inbox_ch.sink(),
     }
+    // Created outside the scope: the watcher fork borrows done_ch,
+    // so it can only be released after the scope (which joins the
+    // watcher) has exited.
+    let done_ch: std.sync.Channel<i64> = std.sync.Channel.unbounded()
+    // Keep-alive sink: a Channel closes when its last Sink is
+    // released, which would lose every later completion signal.
+    let done_keep = done_ch.sink()
     scope {
-        let done_ch: std.sync.Channel<i64> = std.sync.Channel.unbounded()
-        // Keep-alive sink: a Channel closes when its last Sink is
-        // released, which would lose every later completion signal.
-        let done_keep = done_ch.sink()
+        // Completion forwarder: handler finishes are signaled on
+        // done_ch, but the supervisor blocks in the C job queue, so a
+        // watcher task re-enqueues each completion as a queue job
+        // (kind=1) to wake the peek immediately. Without it, Done
+        // would wait for the next request or the 5s watchdog tick.
+        let watcher = fork {
+            loop (n: u64 = 0u64) {
+                match done_ch.recv_timeout(3600000000000u64) {
+                    .Ok(done_port) => blooder.dart_api.Shim.enqueue_done(done_port),
+                    .Err(_) => {}
+                }
+                if n == 18446744073709551615u64 {
+                    break
+                }
+                continue(n + 1u64)
+            }
+        }
         let cancels: Vec<(i64, std.tasks.CancelSource)> = []
         let pending: Vec<(i64, std.sync.Sink<Vec<u8>>)> = []
         let tasks: Vec<(i64, std.tasks.Task<(), std.tasks.NoError>)> = []
@@ -575,11 +651,19 @@ pub fn run_supervisor() needs { blooder.dart_api.DartApi, blooder.dart_api.Shim,
                 }
             }
 
-            if rec.has == 1u8 {
+            if rec.has == 1u8 && rec.kind == 1u8 {
+                // Handler completion (forwarded by the watcher task):
+                // join the task, unregister, post Done.
+                blooder.dart_api.Shim.job_pop()
+                tasks = extract_join(tasks, job_port)
+                cancels = extract_release_src(cancels, job_port)
+                unregister(core, job_port)
+                emit_to(job_port, done_response())
+            } else if rec.has == 1u8 {
                 let buf: Vec<u8> = Vec.filled(rec.len, 0u8)
                 let _ = blooder.dart_api.Shim.job_copy(mut buf.view_of_mut())
                 blooder.dart_api.Shim.job_pop()
-                let plan = handle_job(core, push_port, buf.view_of(), Poster { port: job_port, sink: .None }, no_entry_point)
+                let plan = handle_job(core, push_port, buf.view_of(), Poster { port: job_port, sink: .None })
 
                 match plan.cancel_target {
                     .Some(target) => {
@@ -659,17 +743,6 @@ pub fn run_supervisor() needs { blooder.dart_api.DartApi, blooder.dart_api.Shim,
                 }
             }
 
-            loop {
-                match done_ch.try_recv() {
-                    .Ok(done_port) => {
-                        tasks = extract_join(tasks, done_port)
-                        cancels = extract_release_src(cancels, done_port)
-                        unregister(core, done_port)
-                        emit_to(done_port, done_response())
-                    }
-                    .Err(_) => break,
-                }
-            }
             if iter == 18446744073709551615u64 {
                 break
             }
@@ -687,9 +760,10 @@ pub fn run_supervisor() needs { blooder.dart_api.DartApi, blooder.dart_api.Shim,
         for pair in move pending {
             pair.1.release()
         }
-        done_keep.release()
-        done_ch.release()
+        std.tasks.Task.cancel(move watcher)
     }
+    done_keep.release()
+    done_ch.release()
     let Ctx { push_port: pp, reverse_next: rn, inbox } = ctx
     pp.release_atomic()
     rn.release_atomic()
@@ -723,7 +797,7 @@ priv fn recv_resp(ch: std.sync.Channel<blooder.pb.Response>) -> Option<blooder.p
 }
 
 test "rpc: Ping job routes to handler and echoes payload" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks } {
+    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
@@ -737,7 +811,7 @@ test "rpc: Ping job routes to handler and echoes payload" {
             port: 100,
             kind: .RpcRequest(blooder.pb.RpcRequest { path: "/echo.Echo/Ping", payload: bytes_of("hello") }),
         }.marshal()
-        let plan = handle_job(core, push_port, wire.view_of(), Poster { port: 100, sink: Option.Some(resp_ch.sink()) }, no_entry_point)
+        let plan = handle_job(core, push_port, wire.view_of(), Poster { port: 100, sink: Option.Some(resp_ch.sink()) })
         assert plan.outcome == JobOutcome.DoneOnComplete
 
         let SpawnPlan { cancel_src, req, poster, .. } = plan
@@ -784,7 +858,7 @@ test "rpc: Ping job routes to handler and echoes payload" {
 }
 
 test "rpc: Cancel plan targets the registered port" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks } {
+    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
@@ -793,7 +867,7 @@ test "rpc: Cancel plan targets the registered port" {
             port: 100,
             kind: .RpcRequest(blooder.pb.RpcRequest { path: "/echo.Echo/Ping", payload: bytes_of("x") }),
         }.marshal()
-        let plan = handle_job(core, push_port, wire.view_of(), Poster { port: 100, sink: Option.Some(resp_ch.sink()) }, no_entry_point)
+        let plan = handle_job(core, push_port, wire.view_of(), Poster { port: 100, sink: Option.Some(resp_ch.sink()) })
         let SpawnPlan { cancel_src, poster, .. } = plan
         let cancels: Vec<(i64, std.tasks.CancelSource)> = []
         match move poster {
@@ -814,7 +888,7 @@ test "rpc: Cancel plan targets the registered port" {
             port: 101,
             kind: .Cancel(blooder.pb.Cancel { port: 100, code: 1, message: "cancel" }),
         }.marshal()
-        let plan2 = handle_job(core, push_port, wire.view_of(), Poster { port: 101, sink: .None }, no_entry_point)
+        let plan2 = handle_job(core, push_port, wire.view_of(), Poster { port: 101, sink: .None })
         assert plan2.outcome == JobOutcome.DoneNow
         match plan2.cancel_target {
             .Some(target) => {
@@ -840,7 +914,7 @@ test "rpc: Cancel plan targets the registered port" {
 }
 
 test "rpc: Init stores push port and reports entry failure" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks } {
+    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
@@ -848,7 +922,7 @@ test "rpc: Init stores push port and reports entry failure" {
             port: 55,
             kind: .Init(blooder.pb.Init { push_port: 77, support_dir: "/support" }),
         }.marshal()
-        let plan = handle_job(core, push_port, wire.view_of(), Poster { port: 55, sink: Option.Some(resp_ch.sink()) }, no_entry_point)
+        let plan = handle_job(core, push_port, wire.view_of(), Poster { port: 55, sink: Option.Some(resp_ch.sink()) })
         assert plan.outcome == JobOutcome.DoneNow
         assert atomic_get(push_port) == 77i64
         match recv_resp(resp_ch) {
@@ -863,12 +937,12 @@ test "rpc: Init stores push port and reports entry failure" {
 }
 
 test "rpc: malformed envelope posts Error and no Done" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks } {
+    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
         let bad: Vec<u8> = [0xffu8, 0xffu8]
-        let plan = handle_job(core, push_port, bad.view_of(), Poster { port: 9, sink: Option.Some(resp_ch.sink()) }, no_entry_point)
+        let plan = handle_job(core, push_port, bad.view_of(), Poster { port: 9, sink: Option.Some(resp_ch.sink()) })
         assert plan.outcome == JobOutcome.NoDone
         match recv_resp(resp_ch) {
             .Some(resp) => assert resp == error_response(0, "malformed envelope"),
@@ -898,5 +972,35 @@ test "rpc: scan_timeouts reports once and exempts streaming paths" {
         let (reports2, _) = scan_timeouts(core)
         assert reports2.len() == 0u64
         core.release_mutex()
+    }
+}
+
+test "rpc: EchoHandlerLive serves Ping through the Handler service" {
+    provide { EchoHandlerLive, blooder.dart_api.DartApi, std.tasks.PoolTasks } {
+        let push_port = std.sync.Shared.new_atomic(0i64)
+        let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
+        let dummy_ch: std.sync.Channel<CoreMsg> = std.sync.Channel.unbounded()
+        let ctx = Ctx {
+            push_port: push_port.share(),
+            reverse_next: std.sync.Shared.new_atomic(0i64),
+            inbox: dummy_ch.sink(),
+        }
+        let src = std.tasks.CancelSource.new()
+        let req = blooder.pb.RpcRequest { path: "/echo.Echo/Ping", payload: bytes_of("hello") }
+        Handler.handle(ctx, src, req, Poster { port: 100, sink: Option.Some(resp_ch.sink()) })
+        match recv_resp(resp_ch) {
+            .Some(resp) => assert resp == blooder.pb.Response {
+                kind: .RpcResponse(blooder.pb.RpcResponse { payload: bytes_of("hello") }),
+            },
+            .None => assert false,
+        }
+        src.close()
+        let Ctx { push_port: pp, reverse_next: rn, inbox } = ctx
+        pp.release_atomic()
+        rn.release_atomic()
+        inbox.release()
+        dummy_ch.close_drain { move msg => release_msg(msg) }
+        resp_ch.release()
+        push_port.release_atomic()
     }
 }

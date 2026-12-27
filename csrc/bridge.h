@@ -25,12 +25,18 @@ bool GoDart_CloseNativePort(Dart_Port_DL port);
 typedef struct GoDashJobRecord
 {
     uint8_t has;
+    // 0 = RPC request job, 1 = handler-done job (wakes the supervisor
+    // so it can join the task and post Done without waiting for the
+    // next request or the watchdog timeout).
+    uint8_t kind;
     int64_t port;
     uint64_t len;
 } GoDashJobRecord;
 
 // Snapshots `payload` (BytesContainer*) into the queue; never blocks.
 void GoDash_RpcEnqueue(int64_t port, const void *payload);
+// Enqueues a handler-completion job for `port`; never blocks.
+void GoDash_EnqueueDone(int64_t port);
 // Head-of-queue record; blocks up to timeout_ms (<0 = forever) for a job.
 GoDashJobRecord GoDash_JobPeek(int64_t timeout_ms);
 // Copies head job bytes into out (cap bytes); returns bytes copied (0 if none).

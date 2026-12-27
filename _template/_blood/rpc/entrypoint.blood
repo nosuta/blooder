@@ -1,0 +1,12 @@
+// EntryPointLive is called once when the native library starts. It
+// receives the per-platform database path and the app encryption
+// key from Dart's Init handshake. The wiring generator creates a
+// no-op default only when this file is missing; this template ships
+// an explicit one. Return false to fail Init with Error(500).
+namespace godashapp.rpc
+
+pub layer EntryPointLive: blooder.rpc.EntryPoint {
+    fn open(_db_path: str, _key: str) -> bool {
+        true
+    }
+}

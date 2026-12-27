@@ -41,6 +41,11 @@ typedef _RpcNative = ffi.Void Function(
 typedef _RpcDart = void Function(int, ffi.Pointer<BytesContainer>);
 typedef _FreeNative = ffi.Void Function(ffi.Pointer<BytesContainer>);
 typedef _FreeDart = void Function(ffi.Pointer<BytesContainer>);
+typedef _HotNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Void>,
+);
+typedef _HotDart = int Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Void>);
 typedef _MallocNative = ffi.Pointer<ffi.Void> Function(ffi.IntPtr);
 typedef _MallocDart = ffi.Pointer<ffi.Void> Function(int);
 typedef _FreeMemNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
@@ -338,6 +343,7 @@ Future<void> main(List<String> args) async {
   final freeContainer = lib.lookupFunction<_FreeNative, _FreeDart>(
     'FreeBytesContainer',
   );
+  final hotAdd = lib.lookupFunction<_HotNative, _HotDart>('CalcService_Add');
 
   final process = ffi.DynamicLibrary.process();
   final malloc = process
@@ -474,13 +480,45 @@ Future<void> main(List<String> args) async {
     reqNative,
     reverseResponseRequest(reqNative, askPush.reversePort, utf8.encode('answer')),
   );
-  resp = await reqQ.nextResp();
-  check(resp.kind == 'done', 'reverse_response posts Done [${resp.kind}]');
-  resp = await reqQ.nextResp();
-  check(resp.kind == 'rpc' && utf8.decode(resp.payload) == 'answer',
-      'ask rpc_response is the reply [${resp.kind}]');
+  // The reverse-response Done (supervisor) and the ask RpcResponse
+  // (handler pool thread) race on the same port; accept either order.
+  var sawReplyDone = false;
+  var sawAskReply = false;
+  for (var i = 0; i < 2; i++) {
+    resp = await reqQ.nextResp();
+    if (resp.kind == 'done' && !sawReplyDone) {
+      sawReplyDone = true;
+    } else if (resp.kind == 'rpc' &&
+        utf8.decode(resp.payload) == 'answer' &&
+        !sawAskReply) {
+      sawAskReply = true;
+    }
+  }
+  check(sawReplyDone, 'reverse_response posts Done');
+  check(sawAskReply, 'ask rpc_response is the reply');
   resp = await reqQ.nextResp();
   check(resp.kind == 'done', 'ask posts Done [${resp.kind}]');
+
+  print('hot path CalcService_Add (packed i32 add)');
+  {
+    final reqBuf = malloc(8);
+    final respBuf = malloc(8);
+    final reqBytes = ByteData.sublistView(reqBuf.cast<ffi.Uint8>().asTypedList(8));
+    reqBytes.setInt32(0, 20, Endian.host);
+    reqBytes.setInt32(4, 22, Endian.host);
+    final status = hotAdd(reqBuf, respBuf);
+    check(status == 0, 'hot CalcService_Add status 0 [status=$status]');
+    final sum = ByteData.sublistView(
+      respBuf.cast<ffi.Uint8>().asTypedList(8),
+    ).getInt32(0, Endian.host);
+    check(sum == 42, 'hot CalcService_Add 20+22=42 [sum=$sum]');
+    check(
+      hotAdd(ffi.Pointer<ffi.Void>.fromAddress(0), respBuf) != 0,
+      'hot CalcService_Add rejects NULL request',
+    );
+    freeMem(reqBuf);
+    freeMem(respBuf);
+  }
 
   reqQ.dispose();
   pushQ.dispose();

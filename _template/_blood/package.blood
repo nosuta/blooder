@@ -1,0 +1,15 @@
+Package {
+    name: "godashapp"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "blooder", source: .Path { path: "../blooder" }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "InitializeDartAPI", "RPC", "FreeBytesContainer", "CalcService_Add", "RunCore",
+            "Dart_InitializeApiDL", "GoDart_PostPointerAddress", "GoDart_CloseNativePort",
+            "GoDash_FreeBytesContainer", "GoDash_AllocContainer", "GoDash_RpcEnqueue", "GoDash_EnqueueDone",
+            "GoDash_JobPeek", "GoDash_JobCopy", "GoDash_JobPop", "GoDash_StartCore",
+        ]
+    }
+}

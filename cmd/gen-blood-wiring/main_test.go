@@ -1,0 +1,132 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeFixtureProject(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("package.blood", `Package {
+    name: "godashapp"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["InitializeDartAPI", "RPC", "FreeBytesContainer", "RunCore", "CalcService_Add"]
+    }
+}
+`)
+	write("pb/echo.godash.blood", `namespace godashapp.pb
+
+pub service EchoServiceHandler {
+    fn echo(req: EchoRequest) -> EchoResponse fails { blooder.rpc.RpcError }
+}
+
+pub fn dispatch_echo_service(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { EchoServiceHandler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+    if req.path == "/pb.EchoService/ServerStream" {
+        // blooder:streaming-path /pb.EchoService/ServerStream
+        return true
+    }
+    false
+}
+`)
+	write("pb/echo.hot.blood", `namespace godashapp.pb
+
+// blooder:hot-export CalcService_Add hot_calc_service_add CalcServiceHandler
+pub fn hot_calc_service_add(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.MutPtr<u8>>) -> i32 needs { CalcServiceHandler, std.Unsafe } {
+    0
+}
+`)
+	write("pb/calc.godash.blood", `namespace godashapp.pb
+
+pub service CalcServiceHandler {
+    fn add(req: AddRequest) -> AddResponse fails { blooder.rpc.RpcError }
+}
+
+pub fn dispatch_calc_service(_ctx: blooder.rpc.Ctx, _src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { CalcServiceHandler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+    false
+}
+`)
+	return root
+}
+
+func TestWiringGeneratesMainHandlerAndEntrypoint(t *testing.T) {
+	root := writeFixtureProject(t)
+	if err := run(root); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mainBlood, err := os.ReadFile(filepath.Join(root, "main.blood"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"namespace godashapp",
+		`@export("InitializeDartAPI")`,
+		`@export("RunCore")`,
+		"godashapp.rpc.AppHandlerLive",
+		"godashapp.rpc.EntryPointLive",
+		"godashapp.rpc.EchoServer",
+		"godashapp.rpc.CalcServer",
+		`blooder.rpc.run_supervisor_with(["/pb.EchoService/ServerStream"])`,
+		`@export("CalcService_Add")`,
+		"provide { godashapp.rpc.CalcServer, std.Unsafe }",
+		"godashapp.pb.hot_calc_service_add(req, resp)",
+	} {
+		if !strings.Contains(string(mainBlood), want) {
+			t.Errorf("main.blood missing %q:\n%s", want, mainBlood)
+		}
+	}
+	handler, _ := os.ReadFile(filepath.Join(root, "rpc", "handler.blood"))
+	for _, want := range []string{
+		"pub layer AppHandlerLive: blooder.rpc.Handler",
+		"godashapp.pb.dispatch_echo_service(ctx, src, req, poster)",
+		"godashapp.pb.dispatch_calc_service(ctx, src, req, poster)",
+		`poster.emit(blooder.rpc.error_response(404, "unknown path"))`,
+	} {
+		if !strings.Contains(string(handler), want) {
+			t.Errorf("rpc/handler.blood missing %q:\n%s", want, handler)
+		}
+	}
+	entry, _ := os.ReadFile(filepath.Join(root, "rpc", "entrypoint.blood"))
+	if !strings.Contains(string(entry), "pub layer EntryPointLive: blooder.rpc.EntryPoint") {
+		t.Errorf("default entrypoint not generated:\n%s", entry)
+	}
+
+	// Second run must not overwrite a user-customised entrypoint.
+	custom := "// user customised\n"
+	if err := os.WriteFile(filepath.Join(root, "rpc", "entrypoint.blood"), []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(root); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	after, _ := os.ReadFile(filepath.Join(root, "rpc", "entrypoint.blood"))
+	if string(after) != custom {
+		t.Errorf("entrypoint was overwritten:\n%s", after)
+	}
+}
+
+func TestWiringRequiresHotSymbolInPackageBlood(t *testing.T) {
+	root := writeFixtureProject(t)
+	pkg := filepath.Join(root, "package.blood")
+	data, _ := os.ReadFile(pkg)
+	if err := os.WriteFile(pkg, []byte(strings.Replace(string(data), `"CalcService_Add"`, `"Other"`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := run(root)
+	if err == nil || !strings.Contains(err.Error(), "CalcService_Add") {
+		t.Fatalf("expected missing-symbol error mentioning CalcService_Add, got %v", err)
+	}
+}
