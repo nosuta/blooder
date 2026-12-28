@@ -283,6 +283,7 @@ codegen second, CLI rewrite last, web last.
       half. Slice 5: session resolution (restore+fold) and
       PinsServer for real. Slice 6: Sync (differential pass,
       status) and Inbox (invites/mentions/system-read) for real.
+      Slice 7: ReferenceServer (invite/nevent/naddr cards).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
