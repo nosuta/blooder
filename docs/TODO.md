@@ -277,7 +277,10 @@ codegen second, CLI rewrite last, web last.
       nostr-dependent apps. Slice 3: pool/signer wiring —
       EmojiServer, ProfileServer and DmServer.Send are real
       (relays still empty until settings persistence; profile
-      community fetch and session-bound calls wait). Remaining Step 3: per-service handler
+      community fetch and session-bound calls wait). Slice 4:
+      settings persistence (Go JSON shape, client config built
+      from settings at open) and AppServer's settings/last-view
+      half. Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
       (OPFS store, NIP-07 reverse). Note the generator registers
