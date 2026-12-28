@@ -1,18 +1,18 @@
 // EchoServer implements EchoServiceHandler (generated in pb/).
-namespace godashapp.rpc
+namespace blooderapp.rpc
 
-pub layer EchoServer: godashapp.pb.EchoServiceHandler needs { blooder.rpc.Transport, std.tasks.Tasks } {
-    fn echo(req: godashapp.pb.EchoRequest) -> godashapp.pb.EchoResponse fails { blooder.rpc.RpcError } {
-        godashapp.pb.EchoResponse { message: req.message.clone() }
+pub layer EchoServer: blooderapp.pb.EchoServiceHandler needs { blooder.rpc.Transport, std.tasks.Tasks } {
+    fn echo(req: blooderapp.pb.EchoRequest) -> blooderapp.pb.EchoResponse fails { blooder.rpc.RpcError } {
+        blooderapp.pb.EchoResponse { message: req.message.clone() }
     }
 
-    fn server_stream(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: godashapp.pb.EchoRequest, poster: blooder.rpc.Poster) {
+    fn server_stream(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: blooderapp.pb.EchoRequest, poster: blooder.rpc.Poster) {
         let _ = ctx
         for i in 0u64..5u64 {
             if src.is_cancelled() {
                 break
             }
-            let frame = godashapp.pb.EchoResponse { message: "Stream ${i}: ${req.message}" }
+            let frame = blooderapp.pb.EchoResponse { message: "Stream ${i}: ${req.message}" }
             poster.emit_payload(frame.marshal())
             std.tasks.sleep(std.time.Duration { ns: 50000000 }) catch { _ => () }
         }

@@ -1,6 +1,6 @@
-// `godash clean` / `godash reset`: remove build artifacts (and,
+// `blooder clean` / `blooder reset`: remove build artifacts (and,
 // for reset, the generated Flutter platform directories).
-namespace godash
+namespace blooder
 
 fn clean_artifacts(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let root = ctx.root.clone()
@@ -13,24 +13,24 @@ fn clean_artifacts(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Process, std.sy
     for t in targets.view_of() {
         let _ = rm_rf(join_path(root, t))
     }
-    // Generated Blood protobuf (pb/*.godash.blood, pb/*.hot.blood)
+    // Generated Blood protobuf (pb/*.blooder.blood, pb/*.hot.blood)
     // is a build artifact too; hand-written pb files are kept.
     if is_dir(join_path(root, "pb")) {
-        let _ = run_quiet("/bin/sh", ["-c", "rm -f pb/*.godash.blood pb/*.hot.blood"], root.clone())
+        let _ = run_quiet("/bin/sh", ["-c", "rm -f pb/*.blooder.blood pb/*.hot.blood"], root.clone())
     }
     // Plugin-side build outputs when a native_internal copy exists.
     let plugin_dirs: Vec<str> = [
-        ".godash/native_internal/ios/Headers",
-        ".godash/native_internal/macos/Headers",
-        ".godash/native_internal/ios/native_internal/Frameworks",
-        ".godash/native_internal/macos/native_internal/Frameworks",
+        ".blooder/native_internal/ios/Headers",
+        ".blooder/native_internal/macos/Headers",
+        ".blooder/native_internal/ios/native_internal/Frameworks",
+        ".blooder/native_internal/macos/native_internal/Frameworks",
     ]
     for t in plugin_dirs.view_of() {
         let _ = rm_rf(join_path(root, t))
     }
     if is_file(join_path(root, "pubspec.yaml")) {
         if !run_quiet("flutter", ["clean"], root.clone()) {
-            err_line("godash clean: flutter clean failed (continuing)")
+            err_line("blooder clean: flutter clean failed (continuing)")
         }
     }
     true

@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package pb;
 
-option go_package = "godashapp/pb";
+option go_package = "blooderapp/pb";
 
 message IncrementRequest {
   // Amount added to the stored counter. Zero is treated as 1 by the handler.

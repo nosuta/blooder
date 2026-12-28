@@ -1,6 +1,6 @@
 // Hand-written envelope types + marshal/unmarshal for proto/core.proto.
-// Byte-compatible with godash's MarshalVT output: the golden vectors in
-// the tests below were generated from ../godash/pb. Field emission order
+// Byte-compatible with the MarshalVT output: the golden vectors in
+// the tests below were generated from the reference implementation. Field emission order
 // matches vtproto (Request{port, oneof}, Response{request_port, oneof},
 // other messages in ascending field-number order); proto3 defaults
 // (0, "", empty bytes) are omitted on encode. Decode accepts any field
@@ -209,7 +209,7 @@ pub fn skip_field(data: [u8], mut pos: u64, wire: u64) fails { std.Malformed } {
 }
 
 // --- extra wire helpers for generated message code (Phase 3) --------------
-// The put_*/read_* helpers above are pub so protoc-gen-blood-godash
+// The put_*/read_* helpers above are pub so protoc-gen-blooder
 // output can share them instead of duplicating wire code per file.
 // put_* below always write the tag; generated marshal skips proto3
 // defaults for singular fields itself.
@@ -691,8 +691,8 @@ pub fn Response.unmarshal(data: [u8]) -> Response fails { std.Malformed } {
 }
 
 // --- tests ------------------------------------------------------------------
-// Golden vectors generated from godash's MarshalVT (see header comment);
-// the cases mirror ../godash/pb/envelope_test.go.
+// Golden vectors generated from the MarshalVT output (see header comment);
+// the cases mirror the reference envelope tests.
 
 priv fn hex_val(b: u8) -> u8 {
     if b >= 97u8 {

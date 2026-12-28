@@ -22,8 +22,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: "1.26"
-      - name: Test protoc-gen-blood-godash
-        working-directory: cmd/protoc-gen-blood-godash
+      - name: Test protoc-gen-blooder
+        working-directory: cmd/protoc-gen-blooder
         run: |
           go vet ./...
           go test ./...
@@ -40,12 +40,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           path: blooder
-      # Parity checks read ../godash (proto includes, ring layout
-      # JSON): check godash out as a sibling of this repo.
-      - uses: actions/checkout@v6
-        with:
-          repository: nosuta/godash
-          path: godash
       - name: Install Blood toolchain (pinned 0.0.25)
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh

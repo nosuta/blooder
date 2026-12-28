@@ -27,8 +27,8 @@ shareable extern service JsHost {
 /// the ReceivePort identifies the call; on web the single global
 /// channel needs the stamp for routing) and posts the marshaled
 /// envelope through the JS host. Pushes are global: stamped 0
-/// regardless of the port argument, mirroring ../godash/web's
-/// webPusher. The port argument still routes ring delivery on the
+/// regardless of the port argument, mirroring the
+/// reference webPusher. The port argument still routes ring delivery on the
 /// host side for handler frames.
 pub layer WebTransport: blooder.rpc.Transport needs { JsHost } {
     fn post(port: i64, move resp: blooder.pb.Response) -> bool {

@@ -12,9 +12,9 @@ import (
 	"google.golang.org/protobuf/types/pluginpb"
 )
 
-// hotOptions returns MethodOptions carrying (godash.hot)=true as an
+// hotOptions returns MethodOptions carrying (blooder.hot)=true as an
 // unknown field 50001, matching how protoc delivers the extension
-// when the plugin binary does not link godash's generated pb.
+// when the plugin binary does not link blooder's generated pb.
 func hotOptions() *descriptorpb.MethodOptions {
 	opts := &descriptorpb.MethodOptions{}
 	unknown := protowire.AppendTag(nil, 50001, protowire.VarintType)
@@ -120,9 +120,9 @@ func TestPluginGeneratesHandlerAndHotFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
-	godash, ok := findSuffix(files, ".godash.blood")
+	blooder, ok := findSuffix(files, ".blooder.blood")
 	if !ok {
-		t.Fatalf("missing .godash.blood; files: %v", keys(files))
+		t.Fatalf("missing .blooder.blood; files: %v", keys(files))
 	}
 	for _, want := range []string{
 		"pub struct M {",
@@ -135,8 +135,8 @@ func TestPluginGeneratesHandlerAndHotFile(t *testing.T) {
 		// blooder:streaming-path /test.S/Watch",
 		"blooder:streaming-path /test.S/Watch",
 	} {
-		if !strings.Contains(godash, want) {
-			t.Errorf(".godash.blood missing %q", want)
+		if !strings.Contains(blooder, want) {
+			t.Errorf(".blooder.blood missing %q", want)
 		}
 	}
 	hot, ok := findSuffix(files, ".hot.blood")
@@ -164,7 +164,7 @@ func TestPluginSkipsIneligibleHotMethod(t *testing.T) {
 	if _, ok := findSuffix(files, ".hot.blood"); ok {
 		t.Fatalf("ineligible hot method must not produce a .hot.blood")
 	}
-	if _, ok := findSuffix(files, ".godash.blood"); !ok {
+	if _, ok := findSuffix(files, ".blooder.blood"); !ok {
 		t.Fatalf("the service handler must still be generated")
 	}
 }
@@ -181,7 +181,7 @@ func TestPluginNoHotWhenOptionAbsent(t *testing.T) {
 }
 
 // TestPluginReverseAndPush covers *ReverseService callers and Push*
-// fire-and-forget helpers (godash parity).
+// fire-and-forget helpers (blooder parity).
 func TestPluginReverseAndPush(t *testing.T) {
 	fd := &descriptorpb.FileDescriptorProto{
 		Name:    proto.String("rev.proto"),
@@ -219,9 +219,9 @@ func TestPluginReverseAndPush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
-	content, ok := findSuffix(files, ".godash.blood")
+	content, ok := findSuffix(files, ".blooder.blood")
 	if !ok {
-		t.Fatalf("missing .godash.blood; files: %v", keys(files))
+		t.Fatalf("missing .blooder.blood; files: %v", keys(files))
 	}
 	for _, want := range []string{
 		"pub fn echo_reverse_ask(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: M) -> M fails { blooder.rpc.RpcError }",
@@ -230,7 +230,7 @@ func TestPluginReverseAndPush(t *testing.T) {
 		"type_: \"test.PushTick\"",
 	} {
 		if !strings.Contains(content, want) {
-			t.Errorf(".godash.blood missing %q:\n%s", want, content)
+			t.Errorf(".blooder.blood missing %q:\n%s", want, content)
 		}
 	}
 }
@@ -261,7 +261,7 @@ func TestPluginRepeatedPacked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
-	content, _ := findSuffix(files, ".godash.blood")
+	content, _ := findSuffix(files, ".blooder.blood")
 	for _, want := range []string{
 		"xs: Vec<i32> = []",
 		"blooder.pb.put_len_msg(mut out, 1u64, t)",
@@ -269,7 +269,7 @@ func TestPluginRepeatedPacked(t *testing.T) {
 		"(1u64, 0u64) => xs.push(",
 	} {
 		if !strings.Contains(content, want) {
-			t.Errorf(".godash.blood missing %q:\n%s", want, content)
+			t.Errorf(".blooder.blood missing %q:\n%s", want, content)
 		}
 	}
 	// The packed-arm cursor must be p2, not pos.

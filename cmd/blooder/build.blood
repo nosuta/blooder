@@ -1,18 +1,18 @@
-// Build commands: `godash lib`, `godash web`, `godash android`,
-// `godash ios`, `godash macos`. Native libraries are produced with
+// Build commands: `blooder lib`, `blooder web`, `blooder android`,
+// `blooder ios`, `blooder macos`. Native libraries are produced with
 // `blood build` subprocesses (the scripts/build_native.sh /
 // build_web.sh logic, inlined); Flutter invocations forward extra
-// flags the way godash does.
+// flags the way blooder does.
 //
-// Deviations from godash v1: Android is arm64-only (Blood has no
+// Deviations from blooder v1: Android is arm64-only (Blood has no
 // android-x64 target yet — `--target-platform android-x64` fails
 // with a clear error instead of silently dropping the ABI).
-namespace godash
+namespace blooder
 
 /// The trailing arguments Flutter should receive: everything after
-/// a literal "--", else everything (godash splitPassthrough).
+/// a literal "--", else everything (blooder splitPassthrough).
 pub fn split_passthrough(args: Vec<str>) -> Vec<str> {
-    // Godash semantics: a literal "--" discards everything before
+    // Blooder semantics: a literal "--" discards everything before
     // it; without one, every argument is forwarded.
     let out: Vec<str> = []
     let past = false
@@ -72,8 +72,8 @@ fn mkdir_native(ctx: Ctx, target: str) -> str needs { std.sys.Fs, std.sys.Proces
 }
 
 /// Copies a built artifact into the Flutter plugin dir when the
-/// project materialised one (.godash/native_internal/...), the way
-/// godash's materialised native_internal worked. Best-effort.
+/// project materialised one (.blooder/native_internal/...), the way
+/// blooder's materialised native_internal worked. Best-effort.
 fn copy_to_plugin(ctx: Ctx, src: str, plugin_rel: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let plugin_dir = join_path(ctx.root, plugin_rel)
     if !is_dir(plugin_dir) {
@@ -82,12 +82,12 @@ fn copy_to_plugin(ctx: Ctx, src: str, plugin_rel: str) -> bool needs { std.sys.F
     run_quiet("/bin/sh", ["-c", "cp -R ${shell_quote(src)} ${shell_quote(plugin_dir)}/"], "")
 }
 
-/// `godash lib macos`: cdylib + staticlib + xcframework.
+/// `blooder lib macos`: cdylib + staticlib + xcframework.
 pub fn lib_macos(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let app = app_package_name(ctx.root)
     let lib = lib_name(ctx.root)
     if app.len() == 0u64 {
-        err_line("godash lib macos: no package name in package.blood")
+        err_line("blooder lib macos: no package name in package.blood")
         return false
     }
     let dir = mkdir_native(ctx, "macos")
@@ -106,7 +106,7 @@ pub fn lib_macos(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     // The dylib is the deliverable; warn and continue without .a.
     let built_static = blood_build_try(ctx, entry.clone(), ["--emit".clone(), "staticlib".clone(), "-o".clone(), archive.clone()])
     if !built_static || !is_file(archive.clone()) || !is_file(header.clone()) {
-        err_line("godash lib macos: warning: staticlib skipped (needs the MacOSX15.sdk sysroot); ${lib}.dylib built")
+        err_line("blooder lib macos: warning: staticlib skipped (needs the MacOSX15.sdk sysroot); ${lib}.dylib built")
         return true
     }
     let framework = "${dir}/${lib}.xcframework"
@@ -119,18 +119,18 @@ pub fn lib_macos(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     ) {
         return false
     }
-    copy_to_plugin(ctx, archive, ".godash/native_internal/macos")
-    copy_to_plugin(ctx, header, ".godash/native_internal/macos/Headers")
-    copy_to_plugin(ctx, framework, ".godash/native_internal/macos")
+    copy_to_plugin(ctx, archive, ".blooder/native_internal/macos")
+    copy_to_plugin(ctx, header, ".blooder/native_internal/macos/Headers")
+    copy_to_plugin(ctx, framework, ".blooder/native_internal/macos")
     true
 }
 
-/// `godash lib ios`: device + simulator staticlibs + xcframework.
+/// `blooder lib ios`: device + simulator staticlibs + xcframework.
 pub fn lib_ios(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let app = app_package_name(ctx.root)
     let lib = lib_name(ctx.root)
     if app.len() == 0u64 {
-        err_line("godash lib ios: no package name in package.blood")
+        err_line("blooder lib ios: no package name in package.blood")
         return false
     }
     let dir = mkdir_native(ctx, "ios")
@@ -141,7 +141,7 @@ pub fn lib_ios(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     // library identifier from the file stem, and stems containing
     // "-" (e.g. libdemoapp-ios-arm64) are rejected as invalid.
     // The simulator slice keeps its suffixed name alongside; the
-    // xcframework carries the device slice (godash parity).
+    // xcframework carries the device slice (blooder parity).
     let device = "${dir}/${lib}.a"
     let sim_dir = join_path(dir.clone(), "sim")
     mkdir_p(sim_dir.clone())
@@ -171,17 +171,17 @@ pub fn lib_ios(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     ) {
         return false
     }
-    copy_to_plugin(ctx, framework, ".godash/native_internal/ios")
+    copy_to_plugin(ctx, framework, ".blooder/native_internal/ios")
     true
 }
 
-/// `godash lib android`: arm64-v8a shared library (x86_64 has no
+/// `blooder lib android`: arm64-v8a shared library (x86_64 has no
 /// Blood target yet; see file header).
 pub fn lib_android(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let app = app_package_name(ctx.root)
     let lib = lib_name(ctx.root)
     if app.len() == 0u64 {
-        err_line("godash lib android: no package name in package.blood")
+        err_line("blooder lib android: no package name in package.blood")
         return false
     }
     let dir = absolutize(join_path(join_path(ctx.root, "build/android"), "arm64-v8a"))
@@ -197,7 +197,7 @@ pub fn lib_android(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     ]) {
         return false
     }
-    copy_to_plugin(ctx, so, ".godash/native_internal/android/src/main/jniLibs/arm64-v8a")
+    copy_to_plugin(ctx, so, ".blooder/native_internal/android/src/main/jniLibs/arm64-v8a")
     true
 }
 
@@ -207,13 +207,13 @@ pub fn lib_android(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Pr
 pub fn build_web_wasm(ctx: Ctx, dest: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let app = app_package_name(ctx.root)
     if app.len() == 0u64 {
-        err_line("godash lib web: no package name in package.blood")
+        err_line("blooder lib web: no package name in package.blood")
         return false
     }
     let module_dir = absolutize(blooder_module_dir(ctx.root))
     let cc_wrap = join_path(module_dir.clone(), "wasmwrap/clang")
     if !is_file(cc_wrap.clone()) {
-        err_line("godash lib web: ${cc_wrap} not found (blooder module dir: ${module_dir})")
+        err_line("blooder lib web: ${cc_wrap} not found (blooder module dir: ${module_dir})")
         return false
     }
     let parent = parent_of(dest)
@@ -228,23 +228,23 @@ pub fn build_web_wasm(ctx: Ctx, dest: str) -> bool needs { std.sys.Fs, std.sys.E
     run_sh_task("Build web worker wasm", ctx.root.clone(), script)
 }
 
-/// `godash lib web`: worker wasm + worker.js under build/web/.
+/// `blooder lib web`: worker wasm + worker.js under build/web/.
 pub fn lib_web(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if !build_web_wasm(ctx, "build/web/worker.wasm") {
         return false
     }
     if !write_text_file(join_path(ctx.root, "build/web/worker.js"), worker_js()) {
-        err_line("godash lib web: failed to write build/web/worker.js")
+        err_line("blooder lib web: failed to write build/web/worker.js")
         return false
     }
     out_line("✓ build/web/worker.wasm (+ worker.js)")
     true
 }
 
-/// `godash lib <target>`.
+/// `blooder lib <target>`.
 pub fn run_lib(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if args.len() == 0u64 {
-        err_line("usage: godash lib <android|ios|macos|web>")
+        err_line("usage: blooder lib <android|ios|macos|web>")
         return 1u8
     }
     let ok = match args[0].clone() {
@@ -253,14 +253,14 @@ pub fn run_lib(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         "macos" => lib_macos(ctx),
         "web" => lib_web(ctx),
         _ => {
-            err_line("godash lib: unknown target \"${args[0]}\"")
+            err_line("blooder lib: unknown target \"${args[0]}\"")
             false
         }
     }
     if ok { 0u8 } else { 1u8 }
 }
 
-/// `godash web [build|run] [flutter flags...]`.
+/// `blooder web [build|run] [flutter flags...]`.
 pub fn run_web(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let mode = "build".clone()
     let rest: Vec<str> = []
@@ -274,11 +274,11 @@ pub fn run_web(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
     }
     let forwarded = split_passthrough(rest)
     if mode == "run" && (pass_has_flag(forwarded.clone(), "-d") || pass_has_flag(forwarded.clone(), "--device-id")) {
-        err_line("godash web run: the web target always uses -d web-server; remove the device flag")
+        err_line("blooder web run: the web target always uses -d web-server; remove the device flag")
         return 1u8
     }
     if mode != "build" && mode != "run" {
-        err_line("godash web: unknown mode \"${mode}\" (expected build or run)")
+        err_line("blooder web: unknown mode \"${mode}\" (expected build or run)")
         return 1u8
     }
     if !run_proto(ctx) {
@@ -312,7 +312,7 @@ pub fn run_web(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
     }
 }
 
-/// Parsed `godash android` arguments (godash parity subset).
+/// Parsed `blooder android` arguments (blooder parity subset).
 pub struct AndroidOpts {
     pub mode: str = "apk",
     pub split: bool = false,
@@ -405,11 +405,11 @@ pub fn parse_android_args(args: Vec<str>) -> AndroidOpts {
     opts
 }
 
-/// `godash android [apk|appbundle] [flags]`.
+/// `blooder android [apk|appbundle] [flags]`.
 pub fn run_android(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let opts = parse_android_args(args)
     if opts.error.len() > 0u64 {
-        err_line("godash android: ${opts.error}")
+        err_line("blooder android: ${opts.error}")
         return 1u8
     }
     if !run_proto(ctx) {
@@ -439,7 +439,7 @@ pub fn run_android(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.E
     0u8
 }
 
-/// `godash ios` (release build).
+/// `blooder ios` (release build).
 pub fn run_ios(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if !run_proto(ctx) {
         return 1u8
@@ -456,14 +456,14 @@ pub fn run_ios(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     0u8
 }
 
-/// `godash macos [build|run]` (default: run).
+/// `blooder macos [build|run]` (default: run).
 pub fn run_macos(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let mode = "run".clone()
     if args.len() > 0u64 {
         mode = args[0].clone()
     }
     if mode != "build" && mode != "run" {
-        err_line("godash macos: unknown mode \"${mode}\" (expected build or run)")
+        err_line("blooder macos: unknown mode \"${mode}\" (expected build or run)")
         return 1u8
     }
     if !run_proto(ctx) {

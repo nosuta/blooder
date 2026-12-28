@@ -1,7 +1,7 @@
-// CLI version. Godash stamps this at build time via -ldflags; Blood
+// CLI version. Blooder stamps this at build time via -ldflags; Blood
 // has no equivalent hook yet, so the version is a source constant
 // bumped at release time (lockstep with the blooder tag, Phase 7).
-namespace godash
+namespace blooder
 
 pub const VERSION: str = "0.1.0"
 

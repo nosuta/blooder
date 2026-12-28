@@ -1,10 +1,9 @@
-// gen-blood-wiring generates the godash-owned Blood wiring files for
+// gen-blood-wiring generates the blooder-owned Blood wiring files for
 // an application package: main.blood (native exports + RunCore),
 // main_js.blood (web worker exports, Phase 5), rpc/handler.blood
 // (dispatcher layer) and a default rpc/entrypoint.blood (only when
-// missing, so user customisations survive). It mirrors
-// ../godash/cmd/godash/wiring_gen.go, scanning the
-// protoc-gen-blood-godash output in pb/ instead of .godash.go.
+// missing, so user customisations survive). It scans the
+// protoc-gen-blooder output in pb/.
 //
 // Usage: gen-blood-wiring <projectRoot>
 //
@@ -114,10 +113,10 @@ func scanProject(root string) (*project, error) {
 	p.appName = m[1]
 
 	pbDir := filepath.Join(root, "pb")
-	godashFiles, _ := filepath.Glob(filepath.Join(pbDir, "*.godash.blood"))
-	sort.Strings(godashFiles)
+	blooderFiles, _ := filepath.Glob(filepath.Join(pbDir, "*.blooder.blood"))
+	sort.Strings(blooderFiles)
 	seenSvc := map[string]bool{}
-	for _, path := range godashFiles {
+	for _, path := range blooderFiles {
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
@@ -136,7 +135,7 @@ func scanProject(root string) (*project, error) {
 			svcName := strings.TrimSuffix(handler, "Handler")
 			dispatch := "dispatch_" + snake(svcName)
 			if !dispatchers[dispatch] {
-				return nil, fmt.Errorf("%s: handler service %s has no %s dispatcher (regenerate with protoc-gen-blood-godash)", path, handler, dispatch)
+				return nil, fmt.Errorf("%s: handler service %s has no %s dispatcher (regenerate with protoc-gen-blooder)", path, handler, dispatch)
 			}
 			p.services = append(p.services, serviceInfo{
 				HandlerService: handler,

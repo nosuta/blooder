@@ -1,4 +1,4 @@
-// rpc dispatch core: a sans-I/O port of ../godash/rpc/rpc.go semantics
+// rpc dispatch core: sans-I/O dispatch semantics
 // (async unary + streams, reverse-call pending map, port cancel,
 // slow-RPC watchdog, streaming-path registry) running as a supervisor
 // actor. See AGENTS.md §6 for why: Blood has no mutable globals, and
@@ -13,7 +13,7 @@
 // HandlerInput, the forked handler receives it as an owned local.
 // The unary deadline needs no fork either: the supervisor's periodic
 // scan (job-queue timeout, 5s) cancels overdue unary calls, the same
-// pass that logs slow RPCs (godash logs and times out at 10s too;
+// pass that logs slow RPCs (blooder logs and times out at 10s too;
 // granularity is bounded by the 5s queue timeout).
 //
 // `handle_job` is the pure routing core: parse + Portable-safe state
@@ -85,7 +85,7 @@ pub fn Poster.emit(p: Poster, move resp: blooder.pb.Response) needs { Transport 
 
 /// Emits one RpcResponse frame with an already-marshaled payload.
 /// Generated streaming dispatchers hand the Poster to the service
-/// handler, which emits each frame through here (godash's
+/// handler, which emits each frame through here (blooder's
 /// chan<- *core.Response shaped as a value instead of a channel).
 pub fn Poster.emit_payload(p: Poster, move payload: Vec<u8>) needs { Transport } {
     p.emit(blooder.pb.Response {
@@ -143,7 +143,7 @@ pub struct Ctx {
 }
 
 /// Error returned by generated unary handlers (Phase 3 dispatchers
-/// translate it to an envelope Error, mirroring godash's 500 path).
+/// translate it to an envelope Error, mirroring blooder's 500 path).
 pub struct RpcError {
     code: i32 = 0,
     message: str = "",
@@ -158,7 +158,7 @@ pub shareable service Handler {
     fn handle(ctx: Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, move poster: Poster)
 }
 
-/// App initialisation hook (godash's EntryPoint): called by the
+/// App initialisation hook (blooder's EntryPoint): called by the
 /// supervisor on Init with the per-platform database path and the
 /// app encryption key. Returning false posts Error(500) before Done.
 pub service EntryPoint {
@@ -182,7 +182,7 @@ pub enum JobOutcome {
 
 /// What the supervisor must do after `handle_job`. Posting Done for
 /// DoneNow is the supervisor's job (unregister + Done), mirroring
-/// godash's generated RPC export draining then posting Done.
+/// blooder's generated RPC export draining then posting Done.
 pub struct SpawnPlan {
     outcome: JobOutcome = .DoneNow,
     cancel_src: Option<std.tasks.CancelSource> = .None,
@@ -278,7 +278,7 @@ pub fn done_response() -> blooder.pb.Response {
 
 // Posts a Push via the transport. Returns false when the transport
 // has no registered push destination (native: no Init push port yet,
-// mirroring godash's nil pusher error; web: always posts, stamped 0).
+// mirroring blooder's nil pusher error; web: always posts, stamped 0).
 pub fn push(ctx: Ctx, move p: blooder.pb.Push) -> bool needs { Transport } {
     Transport.post(atomic_get(ctx.push_port), blooder.pb.Response { kind: .Push(p) })
 }
@@ -430,7 +430,7 @@ priv fn unregister(state: std.sync.Shared<std.sync.Mutex<CoreState>>, port: i64)
 /// Parses one envelope job and routes it: registers inflight state,
 /// handles Init/Cancel/ReverseResponse routing decisions, and for
 /// RpcRequest returns a SpawnPlan for the supervisor to execute.
-/// Parse failures post Error and no Done (mirrors godash's generated
+/// Parse failures post Error and no Done (mirrors blooder's generated
 /// RPC export).
 pub fn handle_job(state: std.sync.Shared<std.sync.Mutex<CoreState>>, push_port: std.sync.Shared<std.sync.Atomic<i64>>, data: [u8], move poster: Poster) -> SpawnPlan needs { Transport, EntryPoint } {
     let req = blooder.pb.Request.unmarshal(data) catch {

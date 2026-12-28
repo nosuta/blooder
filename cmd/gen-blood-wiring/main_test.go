@@ -21,14 +21,14 @@ func writeFixtureProject(t *testing.T) string {
 		}
 	}
 	write("package.blood", `Package {
-    name: "godashapp"
+    name: "blooderapp"
     toolchain: "0.0.25"
     ffi: Ffi {
         symbols: ["InitializeDartAPI", "RPC", "FreeBytesContainer", "RunCore", "CalcService_Add", "gd_init", "gd_deliver", "gd_pump"]
     }
 }
 `)
-	write("pb/echo.godash.blood", `namespace godashapp.pb
+	write("pb/echo.blooder.blood", `namespace blooderapp.pb
 
 pub service EchoServiceHandler {
     fn echo(req: EchoRequest) -> EchoResponse fails { blooder.rpc.RpcError }
@@ -42,14 +42,14 @@ pub fn dispatch_echo_service(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, 
     false
 }
 `)
-	write("pb/echo.hot.blood", `namespace godashapp.pb
+	write("pb/echo.hot.blood", `namespace blooderapp.pb
 
 // blooder:hot-export CalcService_Add hot_calc_service_add CalcServiceHandler
 pub fn hot_calc_service_add(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.MutPtr<u8>>) -> i32 needs { CalcServiceHandler, std.Unsafe } {
     0
 }
 `)
-	write("pb/calc.godash.blood", `namespace godashapp.pb
+	write("pb/calc.blooder.blood", `namespace blooderapp.pb
 
 pub service CalcServiceHandler {
     fn add(req: AddRequest) -> AddResponse fails { blooder.rpc.RpcError }
@@ -72,17 +72,17 @@ func TestWiringGeneratesMainHandlerAndEntrypoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"namespace godashapp",
+		"namespace blooderapp",
 		`@export("InitializeDartAPI")`,
 		`@export("RunCore")`,
-		"godashapp.rpc.AppHandlerLive",
-		"godashapp.rpc.EntryPointLive",
-		"godashapp.rpc.EchoServer",
-		"godashapp.rpc.CalcServer",
+		"blooderapp.rpc.AppHandlerLive",
+		"blooderapp.rpc.EntryPointLive",
+		"blooderapp.rpc.EchoServer",
+		"blooderapp.rpc.CalcServer",
 		`blooder.rpc.run_supervisor_with(["/pb.EchoService/ServerStream"])`,
 		`@export("CalcService_Add")`,
-		"provide { godashapp.rpc.CalcServer, std.Unsafe }",
-		"godashapp.pb.hot_calc_service_add(req, resp)",
+		"provide { blooderapp.rpc.CalcServer, std.Unsafe }",
+		"blooderapp.pb.hot_calc_service_add(req, resp)",
 	} {
 		if !strings.Contains(string(mainBlood), want) {
 			t.Errorf("main.blood missing %q:\n%s", want, mainBlood)
@@ -91,8 +91,8 @@ func TestWiringGeneratesMainHandlerAndEntrypoint(t *testing.T) {
 	handler, _ := os.ReadFile(filepath.Join(root, "rpc", "handler.blood"))
 	for _, want := range []string{
 		"pub layer AppHandlerLive: blooder.rpc.Handler",
-		"godashapp.pb.dispatch_echo_service(ctx, src, req, poster)",
-		"godashapp.pb.dispatch_calc_service(ctx, src, req, poster)",
+		"blooderapp.pb.dispatch_echo_service(ctx, src, req, poster)",
+		"blooderapp.pb.dispatch_calc_service(ctx, src, req, poster)",
 		`poster.emit(blooder.rpc.error_response(404, "unknown path"))`,
 	} {
 		if !strings.Contains(string(handler), want) {
@@ -109,9 +109,9 @@ func TestWiringGeneratesMainHandlerAndEntrypoint(t *testing.T) {
 		`@export("gd_pump")`,
 		"blooder.web.WebTransport",
 		"blooder.web.JsHost",
-		"godashapp.rpc.AppHandlerLive",
-		"godashapp.rpc.EntryPointLive",
-		"godashapp.rpc.EchoServer",
+		"blooderapp.rpc.AppHandlerLive",
+		"blooderapp.rpc.EntryPointLive",
+		"blooderapp.rpc.EchoServer",
 		`blooder.web.web_init_with(["/pb.EchoService/ServerStream"])`,
 		"blooder.web.web_deliver(raw, data)",
 		"blooder.web.web_pump(raw, now_ms)",

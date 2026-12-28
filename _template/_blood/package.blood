@@ -1,5 +1,5 @@
 Package {
-    name: "godashapp"
+    name: "blooderapp"
     toolchain: "0.0.25"
     deps: [
         Dep { name: "blooder", source: .Path { path: "../blooder" }, allow_ffi: true }
@@ -9,8 +9,8 @@ Package {
             "InitializeDartAPI", "RPC", "FreeBytesContainer", "CalcService_Add", "RunCore",
             "gd_init", "gd_deliver", "gd_pump",
             "Dart_InitializeApiDL", "GoDart_PostPointerAddress", "GoDart_CloseNativePort",
-            "GoDash_FreeBytesContainer", "GoDash_AllocContainer", "GoDash_RpcEnqueue", "GoDash_EnqueueDone",
-            "GoDash_JobPeek", "GoDash_JobCopy", "GoDash_JobPop", "GoDash_StartCore",
+            "Blooder_FreeBytesContainer", "Blooder_AllocContainer", "Blooder_RpcEnqueue", "Blooder_EnqueueDone",
+            "Blooder_JobPeek", "Blooder_JobCopy", "Blooder_JobPop", "Blooder_StartCore",
             "host_post", "host_now_ms",
         ]
     }

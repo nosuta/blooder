@@ -1,14 +1,14 @@
-// Subprocess and output helpers: the Blood counterpart of godash's
-// shell.go runners. Where godash generated /bin/sh scripts and ran
+// Subprocess and output helpers: the Blood counterpart of blooder's
+// shell.go runners. Where blooder generated /bin/sh scripts and ran
 // them with a spinner, blooder calls std.sys.Process directly with
 // argv arrays (no shell quoting hazards); /bin/sh is still used for
 // the few genuinely shell-shaped operations (find-based listings,
 // rm -rf, sourcing scripts/wasm-env.sh for the web build).
-namespace godash
+namespace blooder
 
 /// Command context threaded through the build commands: project
 /// root ("" or "." means the process cwd) and the Go binary used
-/// for the interim Go codegen plugins (godash's --go flag parity).
+/// for the interim Go codegen plugins (blooder's --go flag parity).
 pub struct Ctx {
     pub root: str = "",
     pub go_bin: str = "go",
@@ -44,7 +44,7 @@ fn make_command(program: str, args: Vec<str>, cwd: str, inherit: bool) -> std.sy
 
 /// Runs a command capturing output. On success returns the captured
 /// stdout; on any failure prints the child's output to stderr
-/// (godash's buffered-output-on-failure behavior) and returns None.
+/// (blooder's buffered-output-on-failure behavior) and returns None.
 pub fn run_capture(program: str, args: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
     let cmd = make_command(program, args, cwd, false)
     let output = std.sys.Process.run(cmd) catch {
@@ -58,15 +58,15 @@ pub fn run_capture(program: str, args: Vec<str>, cwd: str) -> Option<str> needs 
             return .None
         }
         std.sys.IoError { .. } => {
-            err_line("godash: failed to run ${program}")
+            err_line("blooder: failed to run ${program}")
             return .None
         }
     }
     .Some(output.stdout)
 }
 
-/// Runs a command, printing a godash-style ✓/✗ task line. Returns
-/// success. No spinner (cosmetic deviation from godash).
+/// Runs a command, printing a blooder-style ✓/✗ task line. Returns
+/// success. No spinner (cosmetic deviation from blooder).
 pub fn run_task(label: str, program: str, args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
     match run_capture(program, args, cwd) {
         .Some(_) => {
@@ -108,7 +108,7 @@ pub fn tool_present(program: str, args: Vec<str>) -> bool needs { std.sys.Proces
     true
 }
 
-/// POSIX single-quote wrapping (godash shellQuote).
+/// POSIX single-quote wrapping (blooder shellQuote).
 pub fn shell_quote(s: str) -> str {
     "'${s.replace("'", "'\\''")}'"
 }

@@ -4,8 +4,8 @@
 // Raw dart:ffi only, like blooder's tool/ffi_smoke.dart.
 //
 // Run (from a workspace containing blooder + this app):
-//   blood build godashapp.initialize_dart_api --emit cdylib -o /tmp/libgodashapp.dylib
-//   dart tool/template_smoke.dart /tmp/libgodashapp.dylib
+//   blood build blooderapp.initialize_dart_api --emit cdylib -o /tmp/libblooderapp.dylib
+//   dart tool/template_smoke.dart /tmp/libblooderapp.dylib
 
 import 'dart:async';
 import 'dart:convert';
@@ -233,7 +233,7 @@ void check(bool cond, String label) {
 
 Future<void> main(List<String> args) async {
   if (args.isEmpty) {
-    print('usage: dart tool/template_smoke.dart <libgodashapp>');
+    print('usage: dart tool/template_smoke.dart <libblooderapp>');
     return;
   }
   final lib = ffi.DynamicLibrary.open(args.first);

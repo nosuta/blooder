@@ -1,5 +1,5 @@
 #!/bin/sh
-# Generates lib/version/version.dart (port of godash's
+# Generates lib/version/version.dart (port of blooder's
 # cmd/gen_go_build_version with identical Dart output shape):
 #   GoBuildVersion.version = unix timestamp
 #   AppVersion.version     = git describe --tags, else pubspec

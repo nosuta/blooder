@@ -3,7 +3,7 @@
 # `blood build --target wasm32-unknown-unknown --emit cdylib` with the
 # wasi env sourced (wasmwrap clang + wasm-ld --allow-undefined), then
 # verify the import surface: host_post/host_now_ms are satisfied by
-# web/worker.js; the native shim symbols (GoDash_*/GoDart_*) are
+# web/worker.js; the native shim symbols (Blooder_*/GoDart_*) are
 # stubbed by the host and never called on web. Any other import
 # (e.g. a pthread symbol leaking in) fails the build loudly.
 #
@@ -43,9 +43,9 @@ WebAssembly.compile(readFileSync(file)).then((mod) => {
   const allowed = new Set([
     "host_post", "host_now_ms",
     "Dart_InitializeApiDL", "GoDart_PostPointerAddress", "GoDart_CloseNativePort",
-    "GoDash_FreeBytesContainer", "GoDash_AllocContainer", "GoDash_RpcEnqueue",
-    "GoDash_EnqueueDone", "GoDash_JobPeek", "GoDash_JobCopy", "GoDash_JobPop",
-    "GoDash_StartCore",
+    "Blooder_FreeBytesContainer", "Blooder_AllocContainer", "Blooder_RpcEnqueue",
+    "Blooder_EnqueueDone", "Blooder_JobPeek", "Blooder_JobCopy", "Blooder_JobPop",
+    "Blooder_StartCore",
   ]);
   const imports = WebAssembly.Module.imports(mod);
   let bad = 0;

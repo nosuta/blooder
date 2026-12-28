@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build blooder native libraries with `blood build` (Phase 4 hybrid
-# pipeline: the godash CLI shell scripts can call this, or it can be
+# pipeline: the blooder CLI shell scripts can call this, or it can be
 # driven directly during the interim).
 #
 # Usage: scripts/build_native.sh [--entry ENTRY] [--outdir DIR] [--targets LIST]

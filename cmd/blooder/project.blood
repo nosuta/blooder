@@ -1,13 +1,13 @@
-// Project context resolution: the Blood counterpart of godash's
+// Project context resolution: the Blood counterpart of blooder's
 // project.go loadProjectEnv, adapted to the blooder consumption
 // model (pub.dev Dart + tagged Blood package; no Go module graph).
 //
-// Godash source resolution order (preserved, names adapted):
+// Blooder source resolution order (preserved, names adapted):
 //   $BLOODER_MODULE_DIR env
 //   > BLOODER_PATH in custom.mk
 //   > ../blooder (path-dependency sibling checkout)
 //   > Blood package cache ($BLOOD_PKG_CACHE or ~/.cache/blood/v1/pkgs)
-namespace godash
+namespace blooder
 
 /// Byte index of the first occurrence of `needle` (ASCII) in `s`,
 /// or -1. Byte scanning is UTF-8-safe for ASCII needles.
@@ -61,7 +61,7 @@ pub fn quoted_after(s: str, from: i64) -> str {
 }
 
 /// Parses a KEY=VALUE / KEY := VALUE file (core.env, custom.mk,
-/// .godash-template): comments and blank lines ignored.
+/// .blooder-template): comments and blank lines ignored.
 pub fn parse_env_text(text: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     for raw_line in text.lines() {
@@ -103,19 +103,19 @@ pub fn env_var(name: str) -> str needs { std.sys.Env } {
 }
 
 /// Go binary for the interim codegen plugins: a --go flag value
-/// wins (threaded in by main), then $GODASH_GO, then GODASH_GO in
-/// custom.mk, then "go" on PATH. Godash parity: the env let kept
-/// the godash name because custom.mk files share the convention.
+/// wins (threaded in by main), then $BLOODER_GO, then BLOODER_GO in
+/// custom.mk, then "go" on PATH. Blooder parity: the env let kept
+/// the blooder name because custom.mk files share the convention.
 pub fn resolve_go_bin(root: str, flag_value: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if flag_value.len() > 0u64 {
         return flag_value.clone()
     }
-    let from_env = env_var("GODASH_GO").trim().clone()
+    let from_env = env_var("BLOODER_GO").trim().clone()
     if from_env.len() > 0u64 {
         return from_env
     }
     let mk = read_env_file(join_path(root, "custom.mk"))
-    match mk.get_cloned_str("GODASH_GO") {
+    match mk.get_cloned_str("BLOODER_GO") {
         .Some(v) => {
             let t = v.trim().clone()
             if t.len() > 0u64 {

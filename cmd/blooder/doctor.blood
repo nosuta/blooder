@@ -1,8 +1,8 @@
-// `godash doctor`: verify the external tools the blooder workflow
+// `blooder doctor`: verify the external tools the blooder workflow
 // needs. Blood replaces go at the center (blood build/check/test);
 // go remains required insofar as the codegen plugins are still Go
 // binaries built on demand (interim hybrid, Phase 3/4 decision).
-namespace godash
+namespace blooder
 
 struct ToolCheck {
     name: str,
@@ -33,7 +33,7 @@ fn check_chrome() -> bool needs { std.sys.Process, std.sys.Fs } {
 }
 
 /// Prints the per-tool report; returns true when everything is
-/// present. Display name for the Go check mirrors godash `--go`
+/// present. Display name for the Go check mirrors blooder `--go`
 /// handling: the resolved binary path is what gets probed.
 pub fn doctor_all_ok(go_bin: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let all_ok = true
@@ -61,7 +61,7 @@ pub fn run_doctor(go_bin: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std
     } else {
         err_line("✗ Some dependencies are missing")
     }
-    // Godash parity: doctor reports but exits 0; scaffold gates on
+    // Blooder parity: doctor reports but exits 0; scaffold gates on
     // doctor_all_ok itself.
     0u8
 }

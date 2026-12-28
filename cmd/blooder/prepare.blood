@@ -1,15 +1,15 @@
-// `godash prepare`: regenerate project artifacts — Blood protobuf
+// `blooder prepare`: regenerate project artifacts — Blood protobuf
 // + wiring, lib/version/version.dart, missing Flutter platform
-// directories (full-app projects only), and the godash-owned web
-// assets (worker.js). Idempotent, like godash's prepare.
+// directories (full-app projects only), and the blooder-owned web
+// assets (worker.js). Idempotent, like blooder's prepare.
 //
-// Deviations from godash prepare, by design for blooder:
+// Deviations from blooder prepare, by design for blooder:
 //   - no `dart pub global activate protoc_plugin` / Go module
-//     bootstrap: Dart protobuf stays on the godash flow and the
+//     bootstrap: Dart protobuf stays on the blooder flow and the
 //     Blood backend has no Go module of its own.
 //   - no go-licenses step: there are no Go dependencies to license
 //     (the backend is Blood).
-namespace godash
+namespace blooder
 
 /// lib/version/version.dart content (port of scripts/gen_version.sh
 /// with identical Dart output shape).
@@ -92,8 +92,8 @@ pub fn write_version_dart(root: str) -> bool needs { std.sys.Fs, std.sys.Process
 }
 
 /// Copies the embedded worker.js into web/, preserving a
-/// customised host file the way godash does (current template lands
-/// beside it as worker.js.godash with a note).
+/// customised host file the way blooder does (current template lands
+/// beside it as worker.js.blooder with a note).
 pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let web_dir = join_path(root, "web")
     if !is_dir(web_dir) {
@@ -106,10 +106,10 @@ pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } 
             if existing == embedded {
                 return true
             }
-            if !write_text_file("${target}.godash", embedded) {
+            if !write_text_file("${target}.blooder", embedded) {
                 return false
             }
-            err_line("  note: web/worker.js is customised; the current blooder template is in web/worker.js.godash")
+            err_line("  note: web/worker.js is customised; the current blooder template is in web/worker.js.blooder")
             true
         }
         .None => write_text_file(target, embedded),
@@ -134,7 +134,7 @@ pub fn flutter_create_missing(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Proc
         return true
     }
     if !tool_present("flutter", ["--version"]) {
-        err_line("godash prepare: flutter not found; platform directories not created (run `godash doctor`)")
+        err_line("blooder prepare: flutter not found; platform directories not created (run `blooder doctor`)")
         return true
     }
     let csv = missing[0].clone()
@@ -150,7 +150,7 @@ pub fn run_prepare(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     }
     if is_file(join_path(ctx.root, "pubspec.yaml")) {
         if !write_version_dart(ctx.root) {
-            err_line("godash prepare: failed to write lib/version/version.dart")
+            err_line("blooder prepare: failed to write lib/version/version.dart")
             return 1u8
         }
         out_line("✓ lib/version/version.dart")
@@ -159,7 +159,7 @@ pub fn run_prepare(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
         return 1u8
     }
     if !ensure_web_assets(ctx.root) {
-        err_line("godash prepare: failed to write web assets")
+        err_line("blooder prepare: failed to write web assets")
         return 1u8
     }
     out_line("✓ Project prepared")

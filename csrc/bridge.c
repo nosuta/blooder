@@ -1,6 +1,6 @@
 // Native-only (blooder Phase 5): the C shim owns pthreads and the
 // job queue, which do not exist on wasm32-unknown-unknown. On wasm
-// this file is empty; the GoDash_*/GoDart_* symbols stay undefined
+// this file is empty; the Blooder_*/GoDart_* symbols stay undefined
 // at link (--allow-undefined) and become JS-import stubs the worker
 // host fills but never calls (web dispatch goes through host_post).
 #ifndef __wasm32__
@@ -20,7 +20,7 @@ typedef struct bytesContainer
     int size;
 } BytesContainer;
 
-void GoDash_FreeBytesContainer(void *ptr)
+void Blooder_FreeBytesContainer(void *ptr)
 {
     if (ptr == NULL)
     {
@@ -62,9 +62,9 @@ bool GoDart_CloseNativePort(Dart_Port_DL port)
 }
 
 // ---------------------------------------------------------------------------
-// blooder extensions (NOT vendored godash code; see AGENTS.md §6): the job
+// blooder extensions (NOT vendored blooder code; see AGENTS.md §6): the job
 // queue and core thread. Everything below is blooder's own addition; the
-// vendored godash glue above ends at GoDart_CloseNativePort.
+// vendored blooder glue above ends at GoDart_CloseNativePort.
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
@@ -82,28 +82,28 @@ __attribute__((weak)) int32_t blood_last_trap_code(void) { return 0; }
 // defined by this package.
 extern void RunCore(void);
 
-typedef struct GoDashJob
+typedef struct BlooderJob
 {
     int64_t port;
     uint8_t kind;
     uint8_t *data;
     uint64_t len;
-    struct GoDashJob *next;
-} GoDashJob;
+    struct BlooderJob *next;
+} BlooderJob;
 
-static GoDashJob *godash_head = NULL;
-static GoDashJob *godash_tail = NULL;
-static pthread_mutex_t godash_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t godash_cv = PTHREAD_COND_INITIALIZER;
+static BlooderJob *blooder_head = NULL;
+static BlooderJob *blooder_tail = NULL;
+static pthread_mutex_t blooder_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t blooder_cv = PTHREAD_COND_INITIALIZER;
 
-void GoDash_RpcEnqueue(int64_t port, const void *payload)
+void Blooder_RpcEnqueue(int64_t port, const void *payload)
 {
     const BytesContainer *bc = (const BytesContainer *)payload;
     if (bc == NULL || bc->size < 0)
     {
         return;
     }
-    GoDashJob *job = (GoDashJob *)malloc(sizeof(GoDashJob));
+    BlooderJob *job = (BlooderJob *)malloc(sizeof(BlooderJob));
     if (job == NULL)
     {
         return;
@@ -122,23 +122,23 @@ void GoDash_RpcEnqueue(int64_t port, const void *payload)
         memcpy(job->data, bc->message, job->len);
     }
     job->next = NULL;
-    pthread_mutex_lock(&godash_mu);
-    if (godash_tail != NULL)
+    pthread_mutex_lock(&blooder_mu);
+    if (blooder_tail != NULL)
     {
-        godash_tail->next = job;
+        blooder_tail->next = job;
     }
     else
     {
-        godash_head = job;
+        blooder_head = job;
     }
-    godash_tail = job;
-    pthread_cond_signal(&godash_cv);
-    pthread_mutex_unlock(&godash_mu);
+    blooder_tail = job;
+    pthread_cond_signal(&blooder_cv);
+    pthread_mutex_unlock(&blooder_mu);
 }
 
-void GoDash_EnqueueDone(int64_t port)
+void Blooder_EnqueueDone(int64_t port)
 {
-    GoDashJob *job = (GoDashJob *)malloc(sizeof(GoDashJob));
+    BlooderJob *job = (BlooderJob *)malloc(sizeof(BlooderJob));
     if (job == NULL)
     {
         return;
@@ -148,32 +148,32 @@ void GoDash_EnqueueDone(int64_t port)
     job->data = NULL;
     job->len = 0;
     job->next = NULL;
-    pthread_mutex_lock(&godash_mu);
-    if (godash_tail != NULL)
+    pthread_mutex_lock(&blooder_mu);
+    if (blooder_tail != NULL)
     {
-        godash_tail->next = job;
+        blooder_tail->next = job;
     }
     else
     {
-        godash_head = job;
+        blooder_head = job;
     }
-    godash_tail = job;
-    pthread_cond_signal(&godash_cv);
-    pthread_mutex_unlock(&godash_mu);
+    blooder_tail = job;
+    pthread_cond_signal(&blooder_cv);
+    pthread_mutex_unlock(&blooder_mu);
 }
 
-GoDashJobRecord GoDash_JobPeek(int64_t timeout_ms)
+BlooderJobRecord Blooder_JobPeek(int64_t timeout_ms)
 {
-    GoDashJobRecord rec = {0, 0, 0, 0};
-    pthread_mutex_lock(&godash_mu);
-    if (godash_head == NULL && timeout_ms < 0)
+    BlooderJobRecord rec = {0, 0, 0, 0};
+    pthread_mutex_lock(&blooder_mu);
+    if (blooder_head == NULL && timeout_ms < 0)
     {
-        while (godash_head == NULL)
+        while (blooder_head == NULL)
         {
-            pthread_cond_wait(&godash_cv, &godash_mu);
+            pthread_cond_wait(&blooder_cv, &blooder_mu);
         }
     }
-    else if (godash_head == NULL && timeout_ms > 0)
+    else if (blooder_head == NULL && timeout_ms > 0)
     {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -184,50 +184,50 @@ GoDashJobRecord GoDash_JobPeek(int64_t timeout_ms)
             ts.tv_sec++;
             ts.tv_nsec -= 1000000000L;
         }
-        pthread_cond_timedwait(&godash_cv, &godash_mu, &ts);
+        pthread_cond_timedwait(&blooder_cv, &blooder_mu, &ts);
     }
-    if (godash_head != NULL)
+    if (blooder_head != NULL)
     {
         rec.has = 1;
-        rec.kind = godash_head->kind;
-        rec.port = godash_head->port;
-        rec.len = godash_head->len;
+        rec.kind = blooder_head->kind;
+        rec.port = blooder_head->port;
+        rec.len = blooder_head->len;
     }
-    pthread_mutex_unlock(&godash_mu);
+    pthread_mutex_unlock(&blooder_mu);
     return rec;
 }
 
-uint64_t GoDash_JobCopy(uint8_t *out, uint64_t cap)
+uint64_t Blooder_JobCopy(uint8_t *out, uint64_t cap)
 {
-    pthread_mutex_lock(&godash_mu);
+    pthread_mutex_lock(&blooder_mu);
     uint64_t n = 0;
-    if (godash_head != NULL && out != NULL)
+    if (blooder_head != NULL && out != NULL)
     {
-        n = godash_head->len < cap ? godash_head->len : cap;
-        memcpy(out, godash_head->data, n);
+        n = blooder_head->len < cap ? blooder_head->len : cap;
+        memcpy(out, blooder_head->data, n);
     }
-    pthread_mutex_unlock(&godash_mu);
+    pthread_mutex_unlock(&blooder_mu);
     return n;
 }
 
-void GoDash_JobPop(void)
+void Blooder_JobPop(void)
 {
-    pthread_mutex_lock(&godash_mu);
-    GoDashJob *job = godash_head;
+    pthread_mutex_lock(&blooder_mu);
+    BlooderJob *job = blooder_head;
     if (job != NULL)
     {
-        godash_head = job->next;
-        if (godash_head == NULL)
+        blooder_head = job->next;
+        if (blooder_head == NULL)
         {
-            godash_tail = NULL;
+            blooder_tail = NULL;
         }
         free(job->data);
         free(job);
     }
-    pthread_mutex_unlock(&godash_mu);
+    pthread_mutex_unlock(&blooder_mu);
 }
 
-int64_t GoDash_AllocContainer(const uint8_t *data, uint64_t len)
+int64_t Blooder_AllocContainer(const uint8_t *data, uint64_t len)
 {
     BytesContainer *bc = (BytesContainer *)malloc(sizeof(BytesContainer));
     if (bc == NULL)
@@ -248,7 +248,7 @@ int64_t GoDash_AllocContainer(const uint8_t *data, uint64_t len)
     return (int64_t)(uintptr_t)bc;
 }
 
-static void *godash_core_main(void *arg)
+static void *blooder_core_main(void *arg)
 {
     (void)arg;
     if (RunCore == NULL)
@@ -276,12 +276,12 @@ static void *godash_core_main(void *arg)
     return NULL;
 }
 
-static pthread_once_t godash_core_once = PTHREAD_ONCE_INIT;
+static pthread_once_t blooder_core_once = PTHREAD_ONCE_INIT;
 
-static void godash_start_core_once(void)
+static void blooder_start_core_once(void)
 {
     pthread_t th;
-    if (pthread_create(&th, NULL, godash_core_main, NULL) != 0)
+    if (pthread_create(&th, NULL, blooder_core_main, NULL) != 0)
     {
         fprintf(stderr, "blooder: failed to create core thread; RPCs will queue forever\n");
         return;
@@ -289,9 +289,9 @@ static void godash_start_core_once(void)
     pthread_detach(th);
 }
 
-void GoDash_StartCore(void)
+void Blooder_StartCore(void)
 {
-    pthread_once(&godash_core_once, godash_start_core_once);
+    pthread_once(&blooder_core_once, blooder_start_core_once);
 }
 
 #endif /* __wasm32__ */

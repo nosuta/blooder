@@ -1,27 +1,26 @@
 "use strict";
 
-// JS host for the blooder web worker (Phase 5). Replaces godash's
+// JS host for the blooder web worker (Phase 5). Replaces blooder's
 // wasm_exec.js bootstrap: this classic worker script instantiates
 // the Blood wasm module (worker.wasm beside it), satisfies its
 // imports, owns postMessage envelope routing, and stamps nothing —
 // the Blood side stamps Response.request_port (web/js_host.blood)
 // and passes the target port to host_post for ring routing.
 //
-// Wire contract is unchanged from ../godash: the Dart bridge
+// Wire contract: the Dart bridge
 // (lib/bridge/bridge_web.dart, type=classic worker) sends
 // [Uint8Array, SharedArrayBuffer?, slots?, slotBytes?] messages and
 // receives binary Response envelopes (transferable), bare numeric
-// ring signals, and fatal reports on the "__godash_worker_fatal__ "
+// ring signals, and fatal reports on the "__blooder_worker_fatal__ "
 // string prefix. Keep that prefix byte-identical: the Dart side is
 // unchanged by design.
 //
 // SharedArrayBuffer ring: the writer side lives here (Atomics are
 // available in the worker host, and the TODO Phase 5 decision puts
 // it here). Layout constants mirror web/shared_ring_layout.json
-// (byte-identical to ../godash/web/shared_ring_layout.json; the
-// node smoke asserts the JSON files match). Frames that do not fit
+// (the node smoke asserts the JSON values). Frames that do not fit
 // or arrive when the ring is full fall back to the transferable
-// envelope, exactly as ../godash/web/shared.go does — the consumer
+// envelope — the consumer
 // emits one message per frame, in order, and only drains a ring on
 // numeric signals.
 //
@@ -31,7 +30,7 @@
 // (later, with blooder)"). App EntryPoint layers must therefore
 // not open a database on web until that shim lands.
 
-const GODASH_FATAL_PREFIX = "__godash_worker_fatal__ ";
+const BLOODER_FATAL_PREFIX = "__blooder_worker_fatal__ ";
 const SHARED_USED_OFFSET = 0;
 const SHARED_PAYLOAD_BASE = 16;
 const SHARED_FRAME_HEADER = 4;
@@ -112,7 +111,7 @@ function isDoneFrame(bytes) {
   return done;
 }
 
-// --- SharedArrayBuffer ring writer (mirrors ../godash/web/shared.go) -----
+// --- SharedArrayBuffer ring writer ---------------------------------------
 
 class SharedRingWriter {
   constructor(sab, slots, slotSize) {
@@ -183,7 +182,7 @@ function createBlooderHost(wasmSource, options = {}) {
   const rings = new Map(); // String(port) -> SharedRingWriter
 
   function reportFatal(kind, detail) {
-    const text = GODASH_FATAL_PREFIX + kind + (detail ? ": " + detail : "");
+    const text = BLOODER_FATAL_PREFIX + kind + (detail ? ": " + detail : "");
     try {
       console.error(text);
     } catch (_) { /* ignore */ }
@@ -276,7 +275,7 @@ function createBlooderHost(wasmSource, options = {}) {
         wasmSource instanceof WebAssembly.Module
           ? wasmSource
           : await WebAssembly.compile(wasmSource);
-      // Native-only shim symbols (GoDash_*/GoDart_*/Dart_*) are
+      // Native-only shim symbols (Blooder_*/GoDart_*/Dart_*) are
       // imports of the wasm module but unreachable on web (web
       // dispatch uses host_post only). Fill whatever the compiled
       // module still imports with inert stubs so instantiation
@@ -352,7 +351,7 @@ if (
     } catch (e) {
       console.error('blooder worker bootstrap failed:', e);
       try {
-        postMessage(GODASH_FATAL_PREFIX + 'bootstrap: ' + (e && e.message ? e.message : e));
+        postMessage(BLOODER_FATAL_PREFIX + 'bootstrap: ' + (e && e.message ? e.message : e));
       } catch (_) { /* ignore */ }
       try {
         postMessage(undefined);

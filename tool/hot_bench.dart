@@ -1,5 +1,5 @@
 // Latency benchmark for blooder's native bridge (Phase 2 gate),
-// mirroring ../godash/benchmark/native/bench.dart:
+// mirroring the reference native bench:
 //
 //   --mode hot       packed CalcService_Add(i32,i32)->i32 hot export
 //   --mode envelope  async unary Ping through RPC + ReceivePort
@@ -10,7 +10,7 @@
 //   dart tool/hot_bench.dart /tmp/libblooder.dylib --mode hot --n 20000
 //   dart tool/hot_bench.dart /tmp/libblooder.dylib --mode envelope --n 5000
 //
-// Results are recorded in benchmark/RESULTS.md (godash reference:
+// Results are recorded in benchmark/RESULTS.md (blooder reference:
 // hot ~0.5us mean, envelope ~40-48us p50 on macOS arm64).
 
 import 'dart:async';

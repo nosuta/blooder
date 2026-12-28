@@ -1,10 +1,10 @@
-// Vendored copy of godash's internal/hotlayout (same owner/repo family):
+// Vendored copy of blooder's internal/hotlayout (same owner/repo family):
 // the Blood protoc plugin must compute identical packed layouts without
-// importing godash's internal package. The Blood-side reference port
+// importing blooder's internal package. The Blood-side reference port
 // lives in blooder/hotlayout/hotlayout.blood.
 //
 // Package hotlayout computes the packed fixed-layout representation used by
-// the godash hot-path FFI bridge (PLAN.md P3).
+// the blooder hot-path FFI bridge (PLAN.md P3).
 //
 // Both the Go and the Dart protoc plugins use this package so the byte layout
 // of a hot method's request/response is guaranteed to match on both sides of

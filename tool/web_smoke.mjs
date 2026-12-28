@@ -15,12 +15,8 @@ import assert from 'node:assert/strict';
 
 const wasmPath = process.argv[2] ?? 'build/web/worker.wasm';
 
-// --- layout JSON lockstep with godash ---------------------------------------
+// --- layout JSON ------------------------------------------------------------
 const blooderLayout = JSON.parse(readFileSync(new URL('../web/shared_ring_layout.json', import.meta.url), 'utf8'));
-const godashLayout = JSON.parse(
-  readFileSync(new URL('../../godash/web/shared_ring_layout.json', import.meta.url), 'utf8'),
-);
-assert.deepEqual(blooderLayout, godashLayout, 'shared_ring_layout.json diverged from godash');
 assert.deepEqual(blooderLayout, { controlBytes: 16, usedOffset: 0, frameHeaderBytes: 4 });
 
 // --- load worker.js factory --------------------------------------------------

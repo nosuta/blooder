@@ -1,13 +1,13 @@
 # blooder TODO
 
-Blood replacement for `../godash` (Flutter ↔ Go bridge; ~16.9k Go lines
-incl. generated protobuf). Dart side and `proto/core.proto` wire format
+Flutter ↔ native bridge (Blood backend; ~16.9k lines
+incl. generated protobuf in the previous Go implementation). Dart side and `proto/core.proto` wire format
 stay identical — verified by spike: Blood `@export` produces the exact
 Dart ABI (`InitializeDartAPI`, `RPC(i64, BytesContainer*)`,
 `FreeBytesContainer`, hot `<Service>_<Method>(void*,void*) -> i32`) on
 macOS cdylib, iOS staticlib, and Android cdylib.
 
-Strategy: runtime core first (hybrid with the existing godash CLI),
+Strategy: runtime core first (hybrid with the existing Dart-side tooling),
 codegen second, CLI rewrite last, web last.
 
 ## Phase 0 — Scaffolding
@@ -17,14 +17,14 @@ codegen second, CLI rewrite last, web last.
       as the seed in `main.blood` (package `blooder`). Phase 1 adds the
       shim-internal `RunCore` export (§6) and replaces the stub
       bodies.
-- [x] Vendor godash C glue into `csrc/`: `bridge.c`, `dart_api_dl.c`,
-      `dart_api_dl.h`, `bridge.h` from `../godash/dart_api/`, plus the
+- [x] Vendor the C glue into `csrc/`: `bridge.c`, `dart_api_dl.c`,
+      `dart_api_dl.h`, `bridge.h` in `dart_api/`, plus the
       header closure those files need to compile (`dart_api.h`,
       `dart_native_api.h`, `dart_version.h`,
       `internal/dart_api_dl_impl.h`, `DART_LICENSE`). `bridge.c` is then
       extended (clearly separated from vendored code, Phase 1) with
       blooder's dispatcher-thread and container alloc/copy helpers —
-      godash's shim only frees; there is no C-side alloc or copy to vendor.
+      blooder's shim only frees; there is no C-side alloc or copy to vendor.
 - [x] wasi env script in-repo (`scripts/wasm-env.sh` →
       `source ~/.local/wasi-sdk-env.sh` + `wasmwrap/clang` from the
       nostr spike pattern). Verified: macOS cdylib and both
@@ -50,10 +50,10 @@ codegen second, CLI rewrite last, web last.
       byte-compatible with `proto/core.proto` (Init/Cancel/RpcRequest/
       ReverseResponse; Error/Done/Push/RpcResponse). Reuse-buffer
       marshal optimization only after correctness vectors pass
-      (`../godash/pb/envelope_test.go`). Malformed input must fail as a
+      (the reference envelope tests). Malformed input must fail as a
       typed error (→ `Error` + `Done`), never trap: an `@export` trap
       returns zero with no response posted.
-- [x] `rpc`: port dispatch semantics from `../godash/rpc/rpc.go`
+- [x] `rpc`: dispatch semantics (ported)
       (async unary + streams, reverse-call pending map, port cancel,
       slow-RPC watchdog, streaming-path registry; `rpc_test.go` as
       additional vectors) as sans-I/O core with Blood tasks. Keep
@@ -64,10 +64,10 @@ codegen second, CLI rewrite last, web last.
       in its frame — no globals exist in Blood. Per `RpcRequest` job it
       registers inflight/cancel state, forks the handler into its
       never-exiting scope, and learns completion via an internal
-      channel (then joins the task and posts `Done`, mirroring godash's
+      channel (then joins the task and posts `Done`, mirroring blooder's
       generated `RPC` export). The unary deadline is a forked
       sleep-and-cancel of the call token (streams exempt, as in
-      godash). Reverse responses are routed by the supervisor itself
+      blooder). Reverse responses are routed by the supervisor itself
       (plain channel send) — never behind a pool fork, or blocked
       reverse calls could deadlock the reply path. Phase 1 ships a
       built-in echo handler (Ping/Feed/Push/Ask) as the default hook;
@@ -93,11 +93,11 @@ codegen second, CLI rewrite last, web last.
 - [x] Port `internal/hotlayout` (scalar eligibility, natural C alignment,
       ascending field order) with its Go tests as vectors
       (`hotlayout/hotlayout.blood`, 7 tests mirroring
-      `../godash/internal/hotlayout/hotlayout_test.go` incl. enum/oneof/
+      the reference hotlayout tests incl. enum/oneof/
       optional/map rejections; packed `read_*`/`write_*` pointer
       accessors for generated code).
 - [x] Generated hot exports: `(void* req, void* resp) -> i32`, sync,
-      borrow-only buffers. Gate: `../godash/benchmark` native bench —
+      borrow-only buffers. Gate: the reference native bench —
       hot ~0.5µs mean / envelope ~40–48µs p50 class numbers on arm64;
       publish deltas in `benchmark/RESULTS.md` style notes.
       (`CalcService_Add` implemented in `main.blood` via the packed
@@ -108,30 +108,30 @@ codegen second, CLI rewrite last, web last.
 
 ## Phase 3 — Code generation
 
-- [x] `protoc-gen-blood-godash`: `<file>.godash.blood` (handler service
+- [x] `protoc-gen-blooder`: `<file>.blooder.blood` (handler service
       interface + dispatcher: path routing, stream/unary split,
       streaming-path registration) and `<file>.hot.blood`.
-      Reuse `../godash/cmd/protoc-gen-go-godash` logic shape (descriptor
+      Reuse the previous Go plugin's logic shape (descriptor
       parsing via Blood `proto` package) and its tests as behavior spec.
-      Done as a Go plugin (`cmd/protoc-gen-blood-godash`, godash-logic
+      Done as a Go plugin (`cmd/protoc-gen-blooder`, blooder-logic
       shape + vendored hotlayout copy; Blood `proto` package not used —
       interim distribution matches Phase 4). It also generates message
       structs with marshal/unmarshal over `blooder.pb` wire helpers
       (sint/fixed/float bits included). Limitations: client-streaming
-      methods skipped (godash parity), map/oneof/group fields rejected
+      methods skipped (blooder parity), map/oneof/group fields rejected
       with a plugin error. Supervisor dispatch goes through the new
       shareable `blooder.rpc.Handler` service + `EntryPoint` service
       (fn-valued hooks hit a blood 0.0.25 lowering bug); blooder's
       built-in echo handler became `EchoHandlerLive`.
-- [x] Dart plugin: reuse `../godash/cmd/protoc-gen-dart-godash` output
+- [x] Dart plugin: reuse the external Dart protoc plugin output
       unchanged initially (it emits Dart; port to Blood only if plugin
       distribution becomes a problem). (Unchanged: `scripts/gen_proto.sh`
-      handles only the Blood side; Dart pb stays on the godash flow.)
+      handles only the Blood side; Dart pb stays on the blooder flow.)
 - [x] Wiring generator: Blood `main` (native exports + `init` entrypoint/
       dispatcher wiring) and `main_js` (web, Phase 5). User handlers are
       Blood services behind `provide` — breaking change vs Go handlers,
       major version bump, migration note.
-      (`cmd/gen-blood-wiring` scans `pb/*.godash.blood` +
+      (`cmd/gen-blood-wiring` scans `pb/*.blooder.blood` +
       `*.hot.blood` markers and emits `main.blood` +
       `rpc/handler.blood`, plus a default `rpc/entrypoint.blood`
       only when missing; `main_js` deferred to Phase 5.)
@@ -141,11 +141,11 @@ codegen second, CLI rewrite last, web last.
 - [x] Replace `go build -buildmode=c-shared/c-archive` steps with
       `blood build`: macOS `--emit cdylib`, iOS `--emit staticlib`
       (device + simulator slices for xcframework), Android
-      `--emit cdylib --target android-arm64`. Keep the existing godash
-      CLI/build scripts in `../godash` driving these commands during the
-      interim (blooder repo does not need to own the CLI yet).
+      `--emit cdylib --target android-arm64`. Keep the existing
+      CLI/build scripts driving these commands during the interim
+      (blooder repo does not need to own the CLI yet).
       (`scripts/build_native.sh`; macOS/iOS/iOS-sim/Android artifacts
-      verified. godash CLI still drives project builds — blooder-side
+      verified. blooder CLI still drives project builds — blooder-side
       scripts are the interim entry points.)
 - [x] Template: `_template/_go` → `_template/_blood` (Blood handlers for
       echo/stream/hot/counter examples incl. SQLite-backed counter via
@@ -172,7 +172,7 @@ codegen second, CLI rewrite last, web last.
       plus inert stubs for the native-only shim symbols, which the
       host fills by enumerating `Module.imports` and never calls.
       `scripts/build_web.sh` builds + asserts the import surface.)
-- [x] Blood worker entry mirrors `../godash/web` semantics: startup Done
+- [x] Blood worker entry follows the reference web semantics: startup Done
       (port 0), Init handshake, unary/stream/reverse/cancel over the
       envelope, 10s unary deadline.
       (`web/web_shell.blood` is delivery-driven (AGENTS.md §6): each
@@ -190,7 +190,7 @@ codegen second, CLI rewrite last, web last.
       host (Atomics available there); Blood produces frames via import
       calls. Keep the `shared_ring_layout.json` contract byte-identical.
       (Ring writer in `web/worker.js` `SharedRingWriter`, per-frame
-      envelope fallback identical to `../godash/web/shared.go`;
+      envelope fallback identical to the reference implementation;
       `web/shared_ring_layout.json` copied byte-identical and locked
       by the node smoke.)
 - [x] SQLite on web via nostr-blood-style OPFS JS shim (shared with
@@ -204,17 +204,17 @@ codegen second, CLI rewrite last, web last.
 
 ## Phase 6 — CLI rewrite (last)
 
-- [x] Port `cmd/godash` (prepare/proto/lib/clean/reset/upgrade/doctor/
+- [x] Port `cmd/blooder` (prepare/proto/lib/clean/reset/upgrade/doctor/
       scaffold) to Blood: subprocess via `std.sys.Process`, files via
-      `std.sys.Fs`. Resolve template-asset embedding (godash used
+      `std.sys.Fs`. Resolve template-asset embedding (blooder used
       `go:embed`; find the Blood equivalent or ship assets as package
       data) — this is the main unknown.
-      (`cmd/godash/` Blood package, entry `godash.main`. Template
+      (`cmd/blooder/` Blood package, entry `blooder.main`. Template
       embedding resolved by codegen: Blood 0.0.25 has no embed
       facility, so `scripts/gen_template_data.sh` emits
       `template_data.blood` string constants from `_template/_blood`
       + `web/worker.js`; the binary is self-contained. Deviations
-      from godash's Go CLI: argv subprocesses instead of generated
+      from blooder's Go CLI: argv subprocesses instead of generated
       shell scripts (sh only for find/rm/wasm-env), no spinner, no
       go-licenses step, Android arm64-only (no Blood android-x64
       target), macOS staticlib best-effort (Blood 0.0.25 hardcodes
@@ -224,12 +224,12 @@ codegen second, CLI rewrite last, web last.
       version pin), proto idempotent, lib macos/ios/web built,
       template smoke on the scaffolded dylib, node check on the
       scaffolded web wasm, clean removes artifacts + generated pb.)
-- [x] `godash new` pins the CLI version; preserve resolution order
-      (`$GODASH_MODULE_DIR` equivalent for Blood packages) and the
+- [x] `blooder new` pins the CLI version; preserve resolution order
+      (`$BLOODER_MODULE_DIR` equivalent for Blood packages) and the
       no-checkout consumption model (pub.dev Dart + tagged Blood package).
       (`new <version>` rewrites the template's `.Path` blooder dep
       to `.Git { url: "https://github.com/nosuta/blooder", tag:
-      "v<version>" }` and records it in `.godash-template`;
+      "v<version>" }` and records it in `.blooder-template`;
       without a version the path dep is kept for local dev.
       Resolution order: $BLOODER_MODULE_DIR > custom.mk
       BLOODER_PATH > ../blooder > Blood package cache. `upgrade`
@@ -252,22 +252,22 @@ codegen second, CLI rewrite last, web last.
       concord store, Emoji/Pins ported against StubEngine, Message
       501 stub; native smoke + web node check + flutter analyze all
       pass. Web Init fails closed until the OPFS store lands.)
-- [ ] Parity gates vs godash: wire vectors, ring-layout JSON checks
+- [ ] Parity gates vs blooder: wire vectors, ring-layout JSON checks
       (Go+Blood+Dart three-way), benchmark numbers, `flutter analyze`
       clean, web worker protocol tests ported.
       (Step 0 done 2026-12-28: `scripts/parity.sh` core+full PASS
       locally — blood check/test ×2, Go plugin vet/test,
-      template_data regen diff, ring JSON cmp vs godash, web build +
+      template_data regen diff, ring JSON cmp vs blooder, web build +
       node smoke; --full adds ffi smoke, bench rerun (hot 0.145µs /
       envelope p50 34µs, recorded in benchmark/RESULTS.md) and the
       template smoke. CI draft in `.github/workflows/test.yml`
       (Go job + macOS parity job; not yet run on GitHub.)
-- [ ] Tag/release flow mirrors godash (pubspec version = tag; Blood
+- [ ] Tag/release flow mirrors blooder (pubspec version = tag; Blood
       package tagged in lockstep; never move a published tag).
 
 ## Open questions
 
-- Interim CLI ownership: blooder-repo scripts vs ../godash cmd/godash
-  calling `blood build` (recommend the latter until Phase 6).
+- Interim CLI ownership: blooder-repo scripts call `blood build`
+  (the previous Go CLI is gone; Phase 6 replaced it).
 - Dart protoc plugin: port now or ship the Go plugin as a stopgap?
-- Linux/Windows native: godash unsupported them; keep unsupported?
+- Linux/Windows native: the previous implementation unsupported them; keep unsupported?

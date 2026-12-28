@@ -1,5 +1,4 @@
-// Packed fixed-layout computation for the hot-path FFI bridge: a port
-// of ../godash/internal/hotlayout (PLAN.md P3 there). Both the Blood
+// Packed fixed-layout computation for the hot-path FFI bridge. Both the Blood
 // protoc plugin and the generated Dart client must agree on this byte
 // layout, so the rules are identical to a C struct with natural
 // alignment: fields in ascending field-number order, each field
@@ -9,8 +8,8 @@
 //
 // Only fixed-layout scalar fields are supported; anything else makes
 // the message (and therefore the method) ineligible, and callers fall
-// back to the normal protobuf envelope. The tests below mirror
-// ../godash/internal/hotlayout/hotlayout_test.go case for case; the
+// back to the normal protobuf envelope. The tests below mirror the
+// reference test vectors case for case; the
 // protoc plugin carries a Go copy of the same algorithm because
 // plugin distribution is Go-based for now (Phase 4 hybrid interim).
 namespace blooder.hotlayout
@@ -66,7 +65,7 @@ pub struct Layout {
 
 /// Maps a kind to (Blood type, byte size), or None when the kind is
 /// not a fixed-layout scalar. Enum fields are deliberately excluded,
-/// matching godash (a protobuf enum's wire/ABI width is not fixed by
+/// matching blooder (a protobuf enum's wire/ABI width is not fixed by
 /// the descriptor alone in the generated clients).
 pub fn scalar_type(kind: Kind) -> Option<(str, u64)> {
     match kind {
@@ -107,7 +106,7 @@ priv fn cmp_number(a: FieldSpec, b: FieldSpec) -> std.Ordering {
 
 /// Computes the packed layout of a message from its field specs, or
 /// None when any field is ineligible (map/repeated/oneof/presence or
-/// a non-scalar kind), mirroring godash's Compute error return.
+/// a non-scalar kind), mirroring blooder's Compute error return.
 pub fn compute(specs: Vec<FieldSpec>) -> Option<Layout> {
     let sorted: Vec<FieldSpec> = specs.clone()
     sorted.sort_by { (a, b) -> std.Ordering => cmp_number(a, b) }
@@ -211,7 +210,7 @@ pub fn write_f64(p: std.ffi.MutPtr<u8>, off: u64, v: f64) needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<f64>(p.raw() + off).write_at(0u64, v)
 }
 
-// --- tests (vectors from ../godash/internal/hotlayout) -------------------
+// --- tests (reference vectors) -------------------------------------------
 
 priv fn spec(name: str, number: i32, kind: Kind) -> FieldSpec {
     FieldSpec { name: name.clone(), number: number, kind: kind }

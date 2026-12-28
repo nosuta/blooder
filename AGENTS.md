@@ -2,11 +2,10 @@
 
 Guidance for AI coding agents working in the **blooder** repository.
 
-blooder is the Blood replacement for `../godash`: a Flutter ↔ native bridge
-core where the application backend is written in Blood instead of Go. The
-Dart side (`lib/bridge`, generated clients) and the wire format
-(`proto/core.proto`) stay identical to godash; only the native/web backend
-implementation language changes.
+blooder is a Flutter ↔ native bridge core where the application backend
+is written in Blood. The Dart side (`lib/bridge`, generated clients) and
+the wire format (`proto/core.proto`) are the stable contract; only the
+native/web backend implementation language is Blood.
 
 ## Ground rules
 
@@ -16,14 +15,15 @@ implementation language changes.
   Bridge runtime files shipped to projects are source-of-truth but deliberate
   to change.
 - **Performance changes need evidence.** The reference numbers are in
-  `../godash/benchmark/RESULTS.md` (hot path ~0.5µs mean, async envelope
-  ~40–48µs p50 on macOS arm64). A port must measure against them, not assume.
+  `benchmark/RESULTS.md` (previous Go implementation: hot path ~0.5µs mean,
+  async envelope ~40–48µs p50 on macOS arm64). A port must measure against
+  them, not assume.
 - **Pre-alpha Blood**: pin the toolchain; Blood crypto/TLS unaudited.
 - `blood check` / `blood test` must pass for Blood code; Dart side stays
-  clean under `flutter analyze` (0 issues), as in godash.
+  clean under `flutter analyze` (0 issues).
 - Wasm builds need `source ~/.local/wasi-sdk-env.sh` (see `docs/TODO.md`).
 
-## Architecture invariants (inherited from godash — do not break)
+## Architecture invariants (inherited — do not break)
 
 ### 1. Stable C ABI (Dart side is unchanged)
 
@@ -43,8 +43,8 @@ int32_t <Service>_<Method>(void *req, void *resp);   // hot path, 0 = OK
 Response/push containers: the native side allocates (C heap) and Dart frees
 them **through the exported `FreeBytesContainer`**, never with Dart's
 `malloc.free`. Keep the container alloc/free in the vendored C shim
-(`bridge.c` / `dart_api_dl.c` from godash `dart_api/`) so the C allocator
-both allocates and frees, exactly as in godash. Hot-path buffers: Dart
+(`bridge.c` / `dart_api_dl.c` in `dart_api/`) so the C allocator
+both allocates and frees. Hot-path buffers: Dart
 allocates, native only borrows during the call.
 
 Dispatcher snapshot: Dart frees the request container as soon as `RPC`
@@ -52,7 +52,7 @@ returns, but handling happens later on the core thread (§6). The shim
 therefore snapshots the container bytes (C `malloc` + `memcpy`) inside the
 `RPC` export, before returning, and owns the snapshot in its job queue
 until the supervisor has copied it out (`job_pop` frees it). Blood never
-retains shim pointers beyond the copy. Note godash's `bridge.c` only
+retains shim pointers beyond the copy. Note the vendored `bridge.c` only
 *frees* — the alloc/copy/queue helpers are blooder additions to the
 vendored shim, kept separate from the vendored code.
 
@@ -60,7 +60,7 @@ vendored shim, kept separate from the vendored code.
 
 All unary RPCs run async (export parses the request, spawns work off the
 Dart platform thread, posts responses via the native port). There is no
-synchronous unary FFI path — it froze the UI in godash and must not return.
+synchronous unary FFI path — it froze the UI previously and must not return.
 The packed hot path is the deliberate exception: synchronous, scalar-only,
 `@export`-shaped, a few µs per handler.
 
@@ -118,7 +118,7 @@ without new evidence:
   - The slow-RPC watchdog scan runs on job-queue timeout (5s), no extra
     thread or `Tick` export needed.
   - `RunCore` is shim-internal; Dart never resolves it.
-- Concurrency mirrors godash's goroutine model from the supervisor:
+- Concurrency mirrors the previous goroutine model from the supervisor:
   handling one job never blocks jobs behind it (handlers are forks), so
   long-lived streams cannot starve unary calls. The enqueue path is a
   mutex-protected queue append; revisit only with benchmark evidence at
@@ -152,8 +152,8 @@ without new evidence:
   (`wasmwrap/wasm-ld`) so shim symbols become host-stubbed imports
   that are never called. The SharedArrayBuffer ring writer lives
   in the JS host (Atomics there), per-frame envelope fallback
-  identical to godash; `web/shared_ring_layout.json` stays
-  byte-identical to godash's.
+  identical to the reference; `web/shared_ring_layout.json` is the
+  single source of truth for the layout.
 - Supervisor channel discipline (smoke-verified, easy to get wrong):
   a Blood `Channel` closes when its last `Sink` is released, losing
   later signals — supervisor-held channels keep a keep-alive Sink for
@@ -162,7 +162,7 @@ without new evidence:
   it is already queued when the reply job is dequeued; draining
   before the queue peek races it). Handler completions are
   forwarded back into the C queue as kind=1 done jobs
-  (`GoDash_EnqueueDone`, supervisor watcher task): draining the
+  (`Blooder_EnqueueDone`, supervisor watcher task): draining the
   done channel only after `job_peek` returns made Done wait up to
   the 5s watchdog tick (measured 5s envelope p50); the tick now
   only drives watchdog/deadline scans. `Channel.is_closed()` blocked in
@@ -174,8 +174,8 @@ without new evidence:
 
 | tool | output |
 |---|---|
-| `protoc-gen-blood-godash` | `<file>.godash.blood` handler/service + dispatcher, `<file>.hot.blood` packed path |
-| `protoc-gen-dart-godash` | Dart client (initially reused from ../godash; port last) |
+| `protoc-gen-blooder` | `<file>.blooder.blood` handler/service + dispatcher, `<file>.hot.blood` packed path |
+| `protoc-gen-dart` (external) | Dart client generation (external plugin; port last) |
 | `gen-blood-wiring` (+ `scripts/gen_proto.sh`) | app `main.blood`, `main_js.blood` (web `gd_*` exports), `rpc/handler.blood`, dispatcher wiring; `scripts/gen_version.sh` for `version.dart` |
 
 Generated Blood handlers replace Go `*_server.go` — this is a breaking
@@ -186,36 +186,36 @@ API does not change.
 
 ```sh
 blood check && blood test
-# Native libraries (the three platforms godash supports):
+# Native libraries (the three platforms blooder supports):
 source ~/.local/wasi-sdk-env.sh   # only for wasm targets
 blood build app.main --emit cdylib    --target macos-arm64   -o libapp.dylib
 blood build app.main --emit staticlib --target ios-arm64     -o libapp.a
 blood build app.main --emit cdylib    --target android-arm64 -o libapp.so
 ```
 
-Windows/Linux native were unsupported in godash and stay out of scope
+Windows/Linux native were unsupported in blooder and stay out of scope
 (Blood can build them, but nothing in the Dart bridge targets them yet).
 
 ## Repo map (target layout)
 
 | path | what it is |
 |---|---|
-| `csrc/` | vendored godash C glue (`bridge.c`, `dart_api_dl.c`, headers) + blooder dispatcher-thread/alloc extensions to `bridge.c` (§6) |
+| `csrc/` | vendored C glue (`bridge.c`, `dart_api_dl.c`, headers) + blooder dispatcher-thread/alloc extensions to `bridge.c` (§6) |
 | `dart_api/` | Blood bindings over the C shim (InitializeDartAPI, PostPointerAddress, containers) |
 | `rpc/` | dispatch core: Call/CallSink, push, reverse calls, port cancel |
 | `pb/` | envelope types + marshal (hand-written, wire-compatible) |
 | `hotlayout/` | packed-layout computation shared with generators |
 | `web/` | wasm worker: delivery-driven shell + `gd_*` exports, JS host (`worker.js`, owns postMessage + SAB ring writer), `shared_ring_layout.json` |
-| `cmd/protoc-gen-blood-godash/` | Blood protoc plugin (Go, interim distribution) |
+| `cmd/protoc-gen-blooder/` | Blood protoc plugin (Go, interim distribution) |
 | `cmd/gen-blood-wiring/` | app wiring generator (Go, interim) |
-| `cmd/godash/` | the CLI in Blood (new/prepare/proto/lib/web/android/ios/macos/clean/reset/upgrade/doctor); template embedded via generated `template_data.blood` (`scripts/gen_template_data.sh`) |
+| `cmd/blooder/` | the CLI in Blood (new/prepare/proto/lib/web/android/ios/macos/clean/reset/upgrade/doctor); template embedded via generated `template_data.blood` (`scripts/gen_template_data.sh`) |
 | `docs/TODO.md` | phased plan |
 
 ## Status
 
 Phase 1 native runtime core is in place: `dart_api` extern bindings,
 the C job queue + core thread (`csrc/bridge.c` extensions), hand-written
-`pb` envelope codec (byte-identical to godash MarshalVT goldens), and
+`pb` envelope codec (byte-identical to the MarshalVT goldens), and
 the supervisor `rpc` core with a built-in echo handler. `blood check`
 and `blood test` pass (19 tests); `tool/ffi_smoke.dart` passes the full
 vertical on macOS (init, unary with snapshot ownership, stream +
@@ -227,7 +227,7 @@ packed-layout port + pointer accessors, `CalcService_Add`,
 `tool/hot_bench.dart`, `benchmark/RESULTS.md` — hot mean 0.15µs,
 envelope p50 38µs on macOS arm64; handler completions re-enter the
 shim queue as kind=1 done jobs so Done never waits for the 5s tick).
-Codegen: Go plugin `cmd/protoc-gen-blood-godash` (message
+Codegen: Go plugin `cmd/protoc-gen-blooder` (message
 marshal/unmarshal via `blooder.pb` helpers, handler services,
 dispatchers, reverse callers, push helpers, `<file>.hot.blood`),
 wiring generator `cmd/gen-blood-wiring` (`main.blood`,
@@ -235,7 +235,7 @@ wiring generator `cmd/gen-blood-wiring` (`main.blood`,
 through the shareable `blooder.rpc.Handler` / `EntryPoint` services
 (the echo stub is `EchoHandlerLive`). Build pipeline (hybrid):
 `scripts/build_native.sh` (macOS/iOS/iOS-sim/Android verified),
-`scripts/gen_proto.sh`, `scripts/gen_version.sh` (godash
+`scripts/gen_proto.sh`, `scripts/gen_version.sh` (blooder
 `gen_go_build_version` port); template app `_template/_blood`
 (echo/stream/hot/counter — counter in-memory, `bsqlite` swap-in
 documented) verified end-to-end via `tool/template_smoke.dart` in a
@@ -256,8 +256,8 @@ deadline cannot preempt, stream frames burst (see §6). SQLite/OPFS
 on web remains concord-blood's shim to compose (its TODO), not
 blooder's.
 
-Phase 6 (CLI rewrite) is in place since 2026-12-28: `cmd/godash/`
-is a Blood CLI package (entry `godash.main`) implementing
+Phase 6 (CLI rewrite) is in place since 2026-12-28: `cmd/blooder/`
+is a Blood CLI package (entry `blooder.main`) implementing
 new/prepare/proto/lib/web/android/ios/macos/clean/reset/upgrade/
 doctor over `std.sys.Process`/`std.sys.Fs`. Template assets are
 embedded by codegen (`scripts/gen_template_data.sh` →
@@ -265,7 +265,7 @@ embedded by codegen (`scripts/gen_template_data.sh` →
 `new <version>` pins the blooder dep to a tagged `.Git` package;
 resolution order `$BLOODER_MODULE_DIR` > custom.mk `BLOODER_PATH`
 > `../blooder` > Blood package cache. The Go codegen plugins are
-built on demand into `<project>/.godash/bin` (interim hybrid).
+built on demand into `<project>/.blooder/bin` (interim hybrid).
 Verified: 8 CLI unit tests, doctor all-green, scaffold end-to-end
 in a temp workspace (flags/piped prompts/version pin), proto
 idempotency, lib macos (dylib; staticlib best-effort — Blood

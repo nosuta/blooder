@@ -2,7 +2,7 @@
 // (no readdir/remove/rename/exists in Blood 0.0.25): existence is
 // probed with lstat, removal shells out (shell.blood rm_rf), and
 // directory listings come from `find` captures where unavoidable.
-namespace godash
+namespace blooder
 
 pub fn str_bytes(s: str) -> Vec<u8> {
     let bs = std.bytes.Bytes.new()

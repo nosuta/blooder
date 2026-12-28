@@ -1,28 +1,28 @@
-// `godash proto`: regenerate Blood protobuf code and wiring by
+// `blooder proto`: regenerate Blood protobuf code and wiring by
 // building the Go codegen plugins from the blooder module source
 // (interim hybrid distribution, Phases 3-4) and driving protoc.
-// Dart protobuf generation stays on the godash flow unchanged.
+// Dart protobuf generation stays on the blooder flow unchanged.
 //
-// Plugin binaries are cached in <project>/.godash/bin and rebuilt
+// Plugin binaries are cached in <project>/.blooder/bin and rebuilt
 // when missing (the cache is project-local so concurrent projects
 // at different blooder versions do not fight over one binary).
-namespace godash
+namespace blooder
 
 fn plugin_bin(root: str, name: str) -> str {
-    join_path(join_path(root, ".godash/bin"), name)
+    join_path(join_path(root, ".blooder/bin"), name)
 }
 
-/// Builds protoc-gen-blood-godash + gen-blood-wiring from the
-/// blooder module dir into <root>/.godash/bin when absent.
+/// Builds protoc-gen-blooder + gen-blood-wiring from the
+/// blooder module dir into <root>/.blooder/bin when absent.
 pub fn ensure_plugins(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let module_dir = blooder_module_dir(ctx.root)
-    let names: Vec<str> = ["protoc-gen-blood-godash", "gen-blood-wiring"]
+    let names: Vec<str> = ["protoc-gen-blooder", "gen-blood-wiring"]
     for name in names.view_of() {
         let dest = plugin_bin(ctx.root, name)
         if is_file(dest.clone()) {
             continue
         }
-        mkdir_p(join_path(ctx.root, ".godash/bin"))
+        mkdir_p(join_path(ctx.root, ".blooder/bin"))
         // Each plugin is its own Go module: build from its directory
         // (scripts/gen_proto.sh shape), with an absolute -o target.
         let dest_abs = if is_absolute(dest.clone()) {
@@ -39,18 +39,14 @@ pub fn ensure_plugins(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys
     true
 }
 
-/// Locates godash's proto include dir (godash/options.proto):
-/// $GODASH_PROTO_DIR > <blooder>/../godash/proto > <blooder>/proto.
-pub fn godash_proto_dir(ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let from_env = env_var("GODASH_PROTO_DIR").trim().clone()
+/// Locates blooder's proto include dir (blooder/options.proto):
+/// $BLOODER_PROTO_DIR > <blooder>/proto.
+pub fn blooder_proto_dir(ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let from_env = env_var("BLOODER_PROTO_DIR").trim().clone()
     if from_env.len() > 0u64 {
         return absolutize(resolve_relative(ctx.root, from_env))
     }
     let module_dir = blooder_module_dir(ctx.root)
-    let sibling = join_path(module_dir, "../godash/proto")
-    if is_dir(sibling.clone()) {
-        return absolutize(sibling)
-    }
     absolutize(join_path(module_dir, "proto"))
 }
 
@@ -74,7 +70,7 @@ fn proto_files(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } {
 /// wiring generator (main.blood, main_js.blood, rpc/handler.blood).
 pub fn run_proto(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if !is_dir(join_path(ctx.root, "proto")) {
-        err_line("godash proto: no proto/ directory in ${ctx.root}")
+        err_line("blooder proto: no proto/ directory in ${ctx.root}")
         return false
     }
     if !ensure_plugins(ctx) {
@@ -82,21 +78,21 @@ pub fn run_proto(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     }
     let files = proto_files(ctx.root)
     if files.len() == 0u64 {
-        err_line("godash proto: no .proto files under proto/")
+        err_line("blooder proto: no .proto files under proto/")
         return false
     }
     mkdir_p(join_path(ctx.root, "pb"))
     let app = app_package_name(ctx.root)
     // protoc runs with cwd=root, so the plugin path must be absolute.
-    let plugin_path = absolutize(plugin_bin(ctx.root, "protoc-gen-blood-godash"))
+    let plugin_path = absolutize(plugin_bin(ctx.root, "protoc-gen-blooder"))
     let args: Vec<str> = [
         "-I".clone(),
         "proto".clone(),
         "-I".clone(),
-        godash_proto_dir(ctx).clone(),
-        "--plugin=protoc-gen-blood-godash=${plugin_path}".clone(),
-        "--blood-godash_out=pb".clone(),
-        "--blood-godash_opt=blood_package=${app}".clone(),
+        blooder_proto_dir(ctx).clone(),
+        "--plugin=protoc-gen-blooder=${plugin_path}".clone(),
+        "--blooder_out=pb".clone(),
+        "--blooder_opt=blood_package=${app}".clone(),
     ]
     for f in files.view_of() {
         args.push(f.clone())

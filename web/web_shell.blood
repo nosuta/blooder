@@ -8,7 +8,7 @@
 // completion inside the call; cooperative Blood tasks still work
 // within the call, they just cannot suspend across deliveries).
 //
-// Deviations from native/godash-web semantics, forced by the
+// Deviations from native/blooder-web semantics, forced by the
 // single-threaded model (cf. ../nostr-blood docs/WEB_HOST_CONTRACT.md):
 //   - Reverse calls cannot block for the Dart reply: the Push is
 //     posted and the handler sees failure (rpc.reverse_call with
@@ -86,7 +86,7 @@ priv fn web_claim(raw: u64) -> (u64, std.hot.BoxLease<WebState>, WebState) {
 
 /// Create a fresh shell state, box it, and post the startup Done on
 /// port 0 — the handshake the Dart web bridge answers with Init
-/// (../godash/web RunWebWorker posts the same port-0 Done).
+/// (the reference web worker posts the same port-0 Done).
 pub fn web_init_with(move streaming_paths: Vec<str>) -> u64 needs { blooder.rpc.Transport } {
     let handle = match std.hot.try_box_new_shared_with_key(WebState.new_with(move streaming_paths), web_key()) {
         .Ok(r) => r,
@@ -106,7 +106,7 @@ pub fn web_deliver(raw: u64, data: [u8]) -> u64 needs { blooder.rpc.Handler, blo
     // can be stamped with it (native gets it from the RPC export's
     // port argument). A request the worker cannot decode cannot be
     // attributed to a call: report a global (port 0) error and let
-    // the bridge fail its in-flight requests, mirroring ../godash/web.
+    // the bridge fail its in-flight requests, mirroring the reference worker.
     let req_port: i64 = {
         let parsed = blooder.pb.Request.unmarshal(data) catch {
             _ => {
@@ -134,7 +134,7 @@ pub fn web_deliver(raw: u64, data: [u8]) -> u64 needs { blooder.rpc.Handler, blo
             // Nothing is running when a Cancel arrives (dispatch is
             // synchronous), so the target has already completed or
             // never existed; the DoneNow path below answers this
-            // job's own Done, as godash's web sink.done() does.
+            // job's own Done, as blooder's web sink.done() does.
         }
         .None => {}
     }

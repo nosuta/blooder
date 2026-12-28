@@ -2,9 +2,9 @@ syntax = "proto3";
 
 package pb;
 
-option go_package = "godashapp/pb";
+option go_package = "blooderapp/pb";
 
-import "godash/options.proto";
+import "blooder/options.proto";
 
 message EchoRequest { string message = 1; }
 
@@ -27,6 +27,6 @@ service EchoService {
 // async envelope entirely; on web it transparently falls back to the envelope.
 service CalcService {
   rpc Add(AddRequest) returns (AddResponse) {
-    option (godash.hot) = true;
+    option (blooder.hot) = true;
   }
 }
