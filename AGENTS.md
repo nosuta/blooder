@@ -281,5 +281,12 @@ inventory is written (`../nosuta/docs/blooder-inventory.md` on the
 nosuta `blood` branch: 19 services/146 RPCs, entrypoint 3.3k lines,
 hot unused, concord-blood `client` facade still scaffold-only so
 the full reference-app port sequences after it; web NIP-07 reverse
-needs a product decision). Step 2 (vertical slice with stub engine)
-is next. See `docs/TODO.md`.
+needs a product decision). Step 2 vertical slice is in place since
+2026-12-28: nosuta root Blood package (`blood` branch) with
+pb subset (message/emoji/pins; plugin oneof/map gap blocks
+discover/event/invite), EntryPointLive opening+migrating the real
+concord store, Emoji/Pins ported against StubEngine, Message 501
+stub — native smoke, web node check and `flutter analyze` all pass
+(web Init fails closed until the OPFS store). Step 3 (full port)
+sequences after concord-blood's client facade + plugin map/oneof
+support. See `docs/TODO.md`.

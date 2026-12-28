@@ -7,7 +7,7 @@
 // Natively the stubs record every posted frame into a log buffer
 // ("post <port> <hex>\n") so the web shell tests can assert exactly
 // what the shell posted, stamped envelopes included
-// (host_stub_reset / host_stub_log / host_stub_set_now are test
+// (blooder_host_stub_reset / blooder_host_stub_log are the test
 // hooks, declared by an extern service in web/web_shell.blood).
 #ifndef __wasm32__
 
@@ -59,19 +59,19 @@ static void log_frame(int64_t port, const uint8_t *data, size_t len) {
     log_buf[log_len] = '\0';
 }
 
-int32_t host_stub_reset(void) {
+int32_t blooder_host_stub_reset(void) {
     log_len = 0;
     log_buf[0] = '\0';
     return 0;
 }
 
-int64_t host_stub_log(char *out, size_t cap) {
+int64_t blooder_host_stub_log(char *out, size_t cap) {
     size_t n = log_len < cap ? log_len : cap;
     memcpy(out, log_buf, n);
     return (int64_t)n;
 }
 
-void host_stub_set_now(int64_t ms) {
+void blooder_host_stub_set_now(int64_t ms) {
     stub_now_ms = ms;
 }
 
@@ -80,7 +80,11 @@ int32_t host_post(int64_t port, const uint8_t *data, size_t len) {
     return 0;
 }
 
-uint64_t host_now_ms(void) {
+// Weak: nostr-blood's host_stub.c defines host_now_ms too (same
+// JsHost contract name); when both C shims link into one app
+// binary the strong definition wins and this weak fallback
+// covers blooder-only links.
+__attribute__((weak)) uint64_t host_now_ms(void) {
     return (uint64_t)stub_now_ms;
 }
 

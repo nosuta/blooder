@@ -229,8 +229,8 @@ pub fn web_pump(raw: u64, _now_ms: u64) -> u64 {
 // "post <port> <hex>\n", so tests assert stamped envelopes exactly.
 
 extern service HostStub {
-    fn reset() -> i32 = "host_stub_reset"
-    fn log(@ptr mut out: [u8]) -> i64 = "host_stub_log"
+    fn reset() -> i32 = "blooder_host_stub_reset"
+    fn log(@ptr mut out: [u8]) -> i64 = "blooder_host_stub_log"
 }
 
 priv fn stub_log_str() -> str needs { HostStub } {

@@ -343,6 +343,12 @@ func (p *project) renderMainJs() string {
 		"blooder.web.WebTransport",
 		"blooder.web.JsHost",
 		"std.tasks.PoolTasks",
+		// Fail-closed filesystem + live clock for app entrypoints
+		// that declare Fs/Clock needs (e.g. a store open): on web
+		// there is no real Fs until the OPFS host shim lands, and
+		// Empty makes such opens fail cleanly instead of trapping.
+		"std.sys.Fs.Empty",
+		"std.sys.Clock.Live",
 		fmt.Sprintf("%s.rpc.AppHandlerLive", p.appName),
 		fmt.Sprintf("%s.rpc.EntryPointLive", p.appName),
 	}

@@ -245,7 +245,13 @@ codegen second, CLI rewrite last, web last.
       on its `blood` branch — 19 services/146 RPCs, entrypoint.go is
       3.3k lines, hot path unused, concord-blood `client` facade is
       still scaffold-only so Step 3 sequences after concord-blood's
-      own client port; web NIP-07 reverse decision pending.)
+      own client port; web NIP-07 reverse decision pending.
+      Step 2 slice done 2026-12-28: root Blood package in nosuta
+      (pb subset message/emoji/pins — plugin oneof/map gap blocks
+      discover/event/invite), EntryPointLive opens+migrates the real
+      concord store, Emoji/Pins ported against StubEngine, Message
+      501 stub; native smoke + web node check + flutter analyze all
+      pass. Web Init fails closed until the OPFS store lands.)
 - [ ] Parity gates vs godash: wire vectors, ring-layout JSON checks
       (Go+Blood+Dart three-way), benchmark numbers, `flutter analyze`
       clean, web worker protocol tests ported.
