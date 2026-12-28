@@ -272,5 +272,14 @@ idempotency, lib macos (dylib; staticlib best-effort — Blood
 0.0.25 hardcodes the MacOSX15.sdk sysroot)/ios (xcframework)/web
 builds, template smoke on the scaffolded dylib, node check on
 the scaffolded web wasm, clean. Android is arm64-only (no Blood
-android-x64 target). Phase 7 (consumers/parity, tagging) is next.
-See `docs/TODO.md`.
+android-x64 target).
+
+Phase 7 in progress since 2026-12-28: Step 0 parity gates are
+scripted (`scripts/parity.sh`, core+full PASS locally; CI draft in
+`.github/workflows/test.yml`, not yet run on GitHub) and Step 1
+inventory is written (`../nosuta/docs/blooder-inventory.md` on the
+nosuta `blood` branch: 19 services/146 RPCs, entrypoint 3.3k lines,
+hot unused, concord-blood `client` facade still scaffold-only so
+the full reference-app port sequences after it; web NIP-07 reverse
+needs a product decision). Step 2 (vertical slice with stub engine)
+is next. See `docs/TODO.md`.

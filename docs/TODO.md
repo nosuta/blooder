@@ -241,9 +241,21 @@ codegen second, CLI rewrite last, web last.
 
 - [ ] Reference app: `../nosuta` GUI backend handlers rewritten in Blood
       (echo/stream + hot + concord-blood engine), Dart side untouched.
+      (Step 1 inventory done 2026-12-28: `../nosuta/docs/blooder-inventory.md`
+      on its `blood` branch — 19 services/146 RPCs, entrypoint.go is
+      3.3k lines, hot path unused, concord-blood `client` facade is
+      still scaffold-only so Step 3 sequences after concord-blood's
+      own client port; web NIP-07 reverse decision pending.)
 - [ ] Parity gates vs godash: wire vectors, ring-layout JSON checks
       (Go+Blood+Dart three-way), benchmark numbers, `flutter analyze`
       clean, web worker protocol tests ported.
+      (Step 0 done 2026-12-28: `scripts/parity.sh` core+full PASS
+      locally — blood check/test ×2, Go plugin vet/test,
+      template_data regen diff, ring JSON cmp vs godash, web build +
+      node smoke; --full adds ffi smoke, bench rerun (hot 0.145µs /
+      envelope p50 34µs, recorded in benchmark/RESULTS.md) and the
+      template smoke. CI draft in `.github/workflows/test.yml`
+      (Go job + macOS parity job; not yet run on GitHub.)
 - [ ] Tag/release flow mirrors godash (pubspec version = tag; Blood
       package tagged in lockstep; never move a published tag).
 

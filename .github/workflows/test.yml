@@ -1,0 +1,73 @@
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go codegen (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+      - name: Test protoc-gen-blood-godash
+        working-directory: cmd/protoc-gen-blood-godash
+        run: |
+          go vet ./...
+          go test ./...
+      - name: Test gen-blood-wiring
+        working-directory: cmd/gen-blood-wiring
+        run: |
+          go vet ./...
+          go test ./...
+
+  parity:
+    name: Parity gates (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: blooder
+      # Parity checks read ../godash (proto includes, ring layout
+      # JSON): check godash out as a sibling of this repo.
+      - uses: actions/checkout@v6
+        with:
+          repository: nosuta/godash
+          path: godash
+      - name: Install Blood toolchain (pinned 0.0.25)
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          blood toolchain install 0.0.25
+      - name: Install wasi-sdk (wasm worker builds)
+        run: |
+          mkdir -p "$HOME/.local"
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-arm64-macos.tar.gz \
+            | tar xz -C "$HOME/.local"
+          cat > "$HOME/.local/wasi-sdk-env.sh" <<EOF
+          export WASI_SDK="\$HOME/.local/wasi-sdk-35.0-arm64-macos"
+          export BLOOD_WASM_LD="\$WASI_SDK/bin/wasm-ld"
+          EOF
+      - name: Install protoc
+        run: brew install protobuf
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+      - name: Parity gates (core)
+        working-directory: blooder
+        run: ./scripts/parity.sh

@@ -35,4 +35,17 @@ watchdog/deadline scan. Envelope p50 went 5 s -> 38 µs.
 blood build blooder.initialize_dart_api --emit cdylib -o /tmp/libblooder.dylib
 dart tool/hot_bench.dart /tmp/libblooder.dylib --mode hot --n 20000
 dart tool/hot_bench.dart /tmp/libblooder.dylib --mode envelope --n 5000
+# or the whole parity gate (includes both bench modes):
+scripts/parity.sh --full
 ```
+
+## Phase 7 rerun (2026-12-28, same harness/machine class)
+
+| mode | n | min | p50 | p90 | p99 | max | mean |
+|---|---|---|---|---|---|---|---|
+| hot (`CalcService_Add`) | 20000 | 0 µs | 0 µs | 0 µs | 1 µs | 213 µs | 0.145 µs |
+| envelope (async unary Ping) | 5000 | 23 µs | 34 µs | 47 µs | 87 µs | 233 µs | 36.9 µs |
+
+Unchanged in class vs the Phase 2 record above (hot mean 0.15 µs,
+envelope p50 38 µs); godash reference remains hot ~0.5 µs mean /
+envelope p50 40–48 µs.
