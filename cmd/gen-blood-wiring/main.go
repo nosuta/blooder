@@ -286,7 +286,7 @@ pub fn free_bytes_container(payload: Option<std.ffi.Ptr<blooder.BytesContainer>>
 		"std.sys.Host",
 	)
 	if p.hasNostrDep() {
-		provides = append(provides, "nostr.Shim")
+		provides = append(provides, "nostr.Shim", "http.DnsLookup")
 	}
 	provides = append(provides,
 		fmt.Sprintf("%s.rpc.AppHandlerLive", p.appName),
@@ -359,7 +359,11 @@ func (p *project) renderMainJs() string {
 		// nostr-backed apps declare Random needs (secret-key
 		// generation/sealing); native RunCore gets it from
 		// std.sys.Host, the web entry names the Live layer.
-		provides = append(provides, "nostr.Shim", "std.sys.Random.Live")
+		// http.DnsLookup provides http.HostLookup for relay dials;
+		// Poll/TlsRoots get inert test/empty layers on web (the
+		// wasm relay transport is the app's web phase, not the
+		// wiring's concern — dials then fail honestly).
+		provides = append(provides, "nostr.Shim", "http.DnsLookup", "std.sys.Random.Live", "std.sys.Poll.Test", "std.sys.TlsRoots.Empty", "std.sys.Net.Live", "std.sys.Dns.Memory")
 	}
 	provides = append(provides,
 		"std.tasks.PoolTasks",

@@ -274,7 +274,10 @@ codegen second, CLI rewrite last, web last.
       AEAD-sealed keyring; empty account resolves to active) and
       AccountServer's local half against AccountEngine; the
       wiring generator now adds `nostr.Shim` provides for
-      nostr-dependent apps. Remaining Step 3: per-service handler
+      nostr-dependent apps. Slice 3: pool/signer wiring —
+      EmojiServer, ProfileServer and DmServer.Send are real
+      (relays still empty until settings persistence; profile
+      community fetch and session-bound calls wait). Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
       (OPFS store, NIP-07 reverse). Note the generator registers
