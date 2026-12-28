@@ -284,6 +284,7 @@ codegen second, CLI rewrite last, web last.
       PinsServer for real. Slice 6: Sync (differential pass,
       status) and Inbox (invites/mentions/system-read) for real.
       Slice 7: ReferenceServer (invite/nevent/naddr cards).
+      Slice 8: InviteServer (all 8 RPCs via InviteEngine).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
