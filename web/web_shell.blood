@@ -1,0 +1,410 @@
+// Delivery-driven web shell over the rpc routing core (Phase 5):
+// the wasm counterpart of the native supervisor (rpc.run_supervisor).
+// Blocking read loops do not exist on wasm — a handler task waiting
+// in job_peek/recv would deadlock the single-threaded module, since
+// the reply can only arrive via a later JS delivery. So instead the
+// JS host drives progress: every gd_deliver export call makes all
+// progress it can before returning (handlers run synchronously to
+// completion inside the call; cooperative Blood tasks still work
+// within the call, they just cannot suspend across deliveries).
+//
+// Deviations from native/godash-web semantics, forced by the
+// single-threaded model (cf. ../nostr-blood docs/WEB_HOST_CONTRACT.md):
+//   - Reverse calls cannot block for the Dart reply: the Push is
+//     posted and the handler sees failure (rpc.reverse_call with
+//     Ctx.web). Unary/stream handlers must not depend on replies.
+//   - The 10s unary deadline cannot preempt a running handler
+//     (nothing else runs while it runs). gd_pump still scans the
+//     inflight registry for parity/future use; between deliveries
+//     the registry is empty because each call unregisters on Done.
+//   - std.tasks.sleep is immediate on wasm (frozen clock), so
+//     streaming handlers emit their frames in one burst; the Dart
+//     stream still receives every frame followed by Done.
+//   - wall-clock time comes from the host (JsHost.now_ms); the
+//     routing core's std.perf-based start stamps read 0 on wasm,
+//     which only affects the (currently inert) deadline scan.
+//
+// State persistence across export calls is the caller's concern
+// (web_exports.blood boxes WebState with std.hot, claiming and
+// restoring it within each call).
+namespace blooder.web
+
+/// Web shell state: the routing core's Portable registry plus the
+/// push/reverse atomic counters, as the supervisor holds them.
+/// Boxes whole with std.hot, so every field is plain data/handles.
+pub struct WebState {
+    pub core: std.sync.Shared<std.sync.Mutex<blooder.rpc.CoreState>>,
+    pub push_port: std.sync.Shared<std.sync.Atomic<i64>>,
+    pub reverse_next: std.sync.Shared<std.sync.Atomic<i64>>,
+}
+
+pub fn WebState.new_with(move streaming_paths: Vec<str>) -> WebState {
+    let core = std.sync.Shared.new_mutex(blooder.rpc.CoreState.new())
+    for path in move streaming_paths {
+        blooder.rpc.register_streaming_path(core, path)
+    }
+    WebState {
+        core: core,
+        push_port: std.sync.Shared.new_atomic(0i64),
+        reverse_next: std.sync.Shared.new_atomic(0i64),
+    }
+}
+
+priv fn drop_state(move s: WebState) {
+    let WebState { core, push_port, reverse_next } = s
+    core.release_mutex()
+    push_port.release_atomic()
+    reverse_next.release_atomic()
+}
+
+priv fn web_key() -> std.hot.BoxKey<WebState> {
+    std.hot.box_key<WebState>()
+}
+
+/// Claim the shell for `raw` (0 initializes a fresh one with no
+/// app streaming paths), returning the handle to hand back plus the
+/// lease and the state. The caller must box_restore exactly once
+/// before returning, on every path.
+priv fn web_claim(raw: u64) -> (u64, std.hot.BoxLease<WebState>, WebState) {
+    let handle = if raw == 0u64 {
+        match std.hot.try_box_new_shared_with_key(WebState.new_with([]), web_key()) {
+            .Ok(r) => r,
+            .Err(v) => { drop_state(move v); assert false; 0u64 },
+        }
+    } else {
+        raw
+    }
+    match std.hot.try_box_ticket<WebState>(handle, web_key()) {
+        .Claimed(ticket) => {
+            let (lease, shell) = std.hot.box_open(move ticket)
+            (handle, move lease, move shell)
+        },
+        .Invalid => { assert false },
+        .Busy => { assert false },
+    }
+}
+
+/// Create a fresh shell state, box it, and post the startup Done on
+/// port 0 — the handshake the Dart web bridge answers with Init
+/// (../godash/web RunWebWorker posts the same port-0 Done).
+pub fn web_init_with(move streaming_paths: Vec<str>) -> u64 needs { blooder.rpc.Transport } {
+    let handle = match std.hot.try_box_new_shared_with_key(WebState.new_with(move streaming_paths), web_key()) {
+        .Ok(r) => r,
+        .Err(v) => { drop_state(move v); assert false; 0u64 },
+    }
+    let _ = blooder.rpc.Transport.post(0i64, blooder.rpc.done_response())
+    handle
+}
+
+/// Deliver one marshaled Request envelope to the routing core and
+/// run whatever it spawns to completion before returning. Routing
+/// itself is rpc.handle_job (shared with the native supervisor);
+/// only plan execution differs (inline instead of forked).
+pub fn web_deliver(raw: u64, data: [u8]) -> u64 needs { blooder.rpc.Handler, blooder.rpc.EntryPoint, blooder.rpc.Transport } {
+    let (state_handle, lease, state) = web_claim(raw)
+    // The envelope port must be known before dispatch so responses
+    // can be stamped with it (native gets it from the RPC export's
+    // port argument). A request the worker cannot decode cannot be
+    // attributed to a call: report a global (port 0) error and let
+    // the bridge fail its in-flight requests, mirroring ../godash/web.
+    let req_port: i64 = {
+        let parsed = blooder.pb.Request.unmarshal(data) catch {
+            _ => {
+                let _ = blooder.rpc.Transport.post(0i64, blooder.rpc.error_response(0, "malformed envelope"))
+                std.hot.box_restore(move lease, move state)
+                return state_handle
+            }
+        }
+        parsed.port
+    }
+    // Untouched on web (reverse_call short-circuits on Ctx.web before
+    // registering); created per call so no channel state survives
+    // across deliveries inside the boxed shell.
+    let inbox_ch: std.sync.Channel<blooder.rpc.CoreMsg> = std.sync.Channel.unbounded()
+    let ctx = blooder.rpc.Ctx {
+        push_port: state.push_port.share(),
+        reverse_next: state.reverse_next.share(),
+        inbox: inbox_ch.sink(),
+        web: true,
+    }
+    let plan = blooder.rpc.handle_job(state.core, state.push_port, data, blooder.rpc.Poster { port: req_port, sink: .None })
+
+    match plan.cancel_target {
+        .Some(_target) => {
+            // Nothing is running when a Cancel arrives (dispatch is
+            // synchronous), so the target has already completed or
+            // never existed; the DoneNow path below answers this
+            // job's own Done, as godash's web sink.done() does.
+        }
+        .None => {}
+    }
+    match plan.reverse_reply {
+        .Some(_reply) => {
+            // No pending registration can exist on web (reverse_call
+            // never registers); the reply is dropped and answered
+            // with Done by the DoneNow path below.
+        }
+        .None => {}
+    }
+
+    match plan.outcome {
+        .DoneOnComplete => {
+            let blooder.rpc.SpawnPlan { cancel_src, req, poster, .. } = plan
+            match move poster {
+                .Some(poster2) => match move (cancel_src, req) {
+                    (.Some(src), .Some(rpc_req)) => {
+                        blooder.rpc.Handler.handle(ctx, src, rpc_req, move poster2)
+                        src.close()
+                    }
+                    (.Some(src), .None) => {
+                        src.close()
+                        poster2.finish()
+                    }
+                    (.None, .Some(_r)) => poster2.finish(),
+                    (.None, .None) => poster2.finish(),
+                },
+                .None => match move cancel_src {
+                    .Some(src) => src.close(),
+                    .None => {}
+                },
+            }
+            let _ = blooder.rpc.Transport.post(req_port, blooder.rpc.done_response())
+            blooder.rpc.unregister_port(state.core, req_port)
+        }
+        .DoneNow => {
+            let blooder.rpc.SpawnPlan { cancel_src, poster, .. } = plan
+            match move cancel_src {
+                .Some(s) => s.close(),
+                .None => {}
+            }
+            match move poster {
+                .Some(p) => p.finish(),
+                .None => {}
+            }
+            let _ = blooder.rpc.Transport.post(req_port, blooder.rpc.done_response())
+            blooder.rpc.unregister_port(state.core, req_port)
+        }
+        .NoDone => {
+            // handle_job already posted the parse Error.
+            let blooder.rpc.SpawnPlan { cancel_src, poster, .. } = plan
+            match move cancel_src {
+                .Some(s) => s.close(),
+                .None => {}
+            }
+            match move poster {
+                .Some(p) => p.finish(),
+                .None => {}
+            }
+        }
+    }
+
+    let blooder.rpc.Ctx { push_port: pp, reverse_next: rn, inbox, web: _w } = ctx
+    pp.release_atomic()
+    rn.release_atomic()
+    inbox.release()
+    inbox_ch.close_drain { move msg => match msg {
+        .Register { sink, .. } => sink.release(),
+        .Unregister { .. } => {}
+    } }
+    std.hot.box_restore(move lease, move state)
+    state_handle
+}
+
+/// Deadline/watchdog scan for parity with the native supervisor:
+/// runs the shared overdue scan over the inflight registry. Between
+/// deliveries the registry is empty (dispatch is synchronous), so
+/// this is currently inert; it keeps gd_pump meaningful if handler
+/// suspension across deliveries ever becomes possible.
+pub fn web_pump(raw: u64, _now_ms: u64) -> u64 {
+    let (state_handle, lease, state) = web_claim(raw)
+    let _ = blooder.rpc.scan_timeouts(state.core)
+    std.hot.box_restore(move lease, move state)
+    state_handle
+}
+
+// --- tests ------------------------------------------------------------------
+//
+// Native tests over the real WebTransport with the JsHost C stubs
+// (csrc/host_stub.c): every posted frame lands in the stub log as
+// "post <port> <hex>\n", so tests assert stamped envelopes exactly.
+
+extern service HostStub {
+    fn reset() -> i32 = "host_stub_reset"
+    fn log(@ptr mut out: [u8]) -> i64 = "host_stub_log"
+}
+
+priv fn stub_log_str() -> str needs { HostStub } {
+    let buf: Vec<u8> = Vec.with_capacity(65536u64)
+    for _ in 0..65536u64 {
+        buf.push(0u8)
+    }
+    let got = HostStub.log(mut buf.view_of_mut())
+    if got <= 0i64 {
+        return ""
+    }
+    buf.truncate(got.to_u64())
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// The stub log line a post of `resp` to `port` produces (the port
+/// is the host_post argument; the envelope carries its own stamp).
+priv fn post_line(port: i64, resp: blooder.pb.Response) -> str {
+    let bytes = resp.marshal()
+    "post ${port} ${std.enc.hex_str(bytes.view_of())}\n"
+}
+
+priv fn cat(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let bs = std.bytes.Bytes.new()
+    bs.push_str(s)
+    let raw = bs.view_of()
+    let out: Vec<u8> = Vec.filled(raw.len(), 0u8)
+    for i in 0u64..raw.len() {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn frame_line(payload: str) -> str {
+    post_line(12, blooder.pb.Response {
+        request_port: 12,
+        kind: .RpcResponse(blooder.pb.RpcResponse { payload: bytes_of(payload) }),
+    })
+}
+
+priv fn stamped_done(port: i64) -> blooder.pb.Response {
+    blooder.pb.Response {
+        request_port: port,
+        kind: .Done(blooder.pb.Done { code: 0, message: "" }),
+    }
+}
+
+test "web: init posts startup Done on port 0" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        HostStub.reset()
+        let h = web_init_with([])
+        assert h != 0u64
+        assert stub_log_str() == post_line(0, blooder.rpc.done_response())
+    }
+}
+
+test "web: Ping echoes stamped response then Done" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        let h = web_init_with([])
+        HostStub.reset()
+        let wire = blooder.pb.Request {
+            port: 11,
+            kind: .RpcRequest(blooder.pb.RpcRequest { path: "/echo.Echo/Ping", payload: bytes_of("hello") }),
+        }.marshal()
+        let h2 = web_deliver(h, wire.view_of())
+        assert h2 == h
+        let want = cat(post_line(11, blooder.pb.Response {
+            request_port: 11,
+            kind: .RpcResponse(blooder.pb.RpcResponse { payload: bytes_of("hello") }),
+        }), post_line(11, stamped_done(11)))
+        assert stub_log_str() == want
+    }
+}
+
+test "web: Init failure posts Error 500 and Done" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        let h = web_init_with([])
+        HostStub.reset()
+        let wire = blooder.pb.Request {
+            port: 55,
+            kind: .Init(blooder.pb.Init { push_port: 77, support_dir: "/support" }),
+        }.marshal()
+        let _h = web_deliver(h, wire.view_of())
+        let want = cat(post_line(55, blooder.pb.Response {
+            request_port: 55,
+            kind: .Error(blooder.pb.Error { code: 500, message: "entry point failed" }),
+        }), post_line(55, stamped_done(55)))
+        assert stub_log_str() == want
+    }
+}
+
+test "web: malformed envelope posts global Error on port 0" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        let h = web_init_with([])
+        HostStub.reset()
+        let bad: Vec<u8> = [0xffu8, 0xffu8]
+        let _h = web_deliver(h, bad.view_of())
+        let want = post_line(0, blooder.pb.Response {
+            request_port: 0,
+            kind: .Error(blooder.pb.Error { code: 0, message: "malformed envelope" }),
+        })
+        assert stub_log_str() == want
+    }
+}
+
+test "web: Feed streams stamped frames then Done" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        let h = web_init_with([])
+        HostStub.reset()
+        let wire = blooder.pb.Request {
+            port: 12,
+            kind: .RpcRequest(blooder.pb.RpcRequest { path: "/echo.Echo/Feed", payload: bytes_of("x") }),
+        }.marshal()
+        let _h = web_deliver(h, wire.view_of())
+        let want = cat(cat(cat(cat(frame_line("frame-0"), frame_line("frame-1")), frame_line("frame-2")), frame_line("frame-3")), post_line(12, stamped_done(12)))
+        assert stub_log_str() == want
+    }
+}
+
+test "web: Cancel answers Done stamped with the cancel port" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        let h = web_init_with([])
+        HostStub.reset()
+        let wire = blooder.pb.Request {
+            port: 77,
+            kind: .Cancel(blooder.pb.Cancel { port: 999, code: 1, message: "cancel" }),
+        }.marshal()
+        let _h = web_deliver(h, wire.view_of())
+        assert stub_log_str() == post_line(77, stamped_done(77))
+    }
+}
+
+test "web: Push posts global Push stamp 0 then response and Done" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        let h = web_init_with([])
+        HostStub.reset()
+        let wire = blooder.pb.Request {
+            port: 13,
+            kind: .RpcRequest(blooder.pb.RpcRequest { path: "/echo.Echo/Push", payload: bytes_of("x") }),
+        }.marshal()
+        let _h = web_deliver(h, wire.view_of())
+        let want = cat(cat(post_line(0, blooder.pb.Response {
+            request_port: 0,
+            kind: .Push(blooder.pb.Push { type_: "echo.tick", payload: bytes_of("x"), reverse_port: 0 }),
+        }), post_line(13, blooder.pb.Response {
+            request_port: 13,
+            kind: .RpcResponse(blooder.pb.RpcResponse { payload: bytes_of("pushed") }),
+        })), post_line(13, stamped_done(13)))
+        assert stub_log_str() == want
+    }
+}
+
+test "web: Ask posts Push then fails reverse (web deviation)" {
+    provide { WebTransport, JsHost, HostStub, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        let h = web_init_with([])
+        HostStub.reset()
+        let wire = blooder.pb.Request {
+            port: 14,
+            kind: .RpcRequest(blooder.pb.RpcRequest { path: "/echo.Echo/Ask", payload: bytes_of("q") }),
+        }.marshal()
+        let _h = web_deliver(h, wire.view_of())
+        let want = cat(cat(post_line(0, blooder.pb.Response {
+            request_port: 0,
+            kind: .Push(blooder.pb.Push { type_: "echo.ask", payload: bytes_of("q"), reverse_port: 1 }),
+        }), post_line(14, blooder.pb.Response {
+            request_port: 14,
+            kind: .Error(blooder.pb.Error { code: 500, message: "reverse call failed" }),
+        })), post_line(14, stamped_done(14)))
+        assert stub_log_str() == want
+    }
+}

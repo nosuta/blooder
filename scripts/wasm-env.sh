@@ -17,4 +17,7 @@ fi
 
 blooder_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export BLOOD_CC="$blooder_root/wasmwrap/clang"
+# wasm-ld wrapper adds --allow-undefined so host_*/native shim
+# symbols become JS imports instead of link errors (Phase 5).
+export BLOOD_WASM_LD="$blooder_root/wasmwrap/wasm-ld"
 unset blooder_root

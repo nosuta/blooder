@@ -1,7 +1,7 @@
 // EchoServer implements EchoServiceHandler (generated in pb/).
 namespace godashapp.rpc
 
-pub layer EchoServer: godashapp.pb.EchoServiceHandler needs { blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub layer EchoServer: godashapp.pb.EchoServiceHandler needs { blooder.rpc.Transport, std.tasks.Tasks } {
     fn echo(req: godashapp.pb.EchoRequest) -> godashapp.pb.EchoResponse fails { blooder.rpc.RpcError } {
         godashapp.pb.EchoResponse { message: req.message.clone() }
     }

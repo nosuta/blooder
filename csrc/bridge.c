@@ -1,3 +1,10 @@
+// Native-only (blooder Phase 5): the C shim owns pthreads and the
+// job queue, which do not exist on wasm32-unknown-unknown. On wasm
+// this file is empty; the GoDash_*/GoDart_* symbols stay undefined
+// at link (--allow-undefined) and become JS-import stubs the worker
+// host fills but never calls (web dispatch goes through host_post).
+#ifndef __wasm32__
+
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -286,3 +293,5 @@ void GoDash_StartCore(void)
 {
     pthread_once(&godash_core_once, godash_start_core_once);
 }
+
+#endif /* __wasm32__ */

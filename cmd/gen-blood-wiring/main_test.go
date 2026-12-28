@@ -24,7 +24,7 @@ func writeFixtureProject(t *testing.T) string {
     name: "godashapp"
     toolchain: "0.0.25"
     ffi: Ffi {
-        symbols: ["InitializeDartAPI", "RPC", "FreeBytesContainer", "RunCore", "CalcService_Add"]
+        symbols: ["InitializeDartAPI", "RPC", "FreeBytesContainer", "RunCore", "CalcService_Add", "gd_init", "gd_deliver", "gd_pump"]
     }
 }
 `)
@@ -34,7 +34,7 @@ pub service EchoServiceHandler {
     fn echo(req: EchoRequest) -> EchoResponse fails { blooder.rpc.RpcError }
 }
 
-pub fn dispatch_echo_service(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { EchoServiceHandler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub fn dispatch_echo_service(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { EchoServiceHandler, blooder.rpc.Transport, std.tasks.Tasks } {
     if req.path == "/pb.EchoService/ServerStream" {
         // blooder:streaming-path /pb.EchoService/ServerStream
         return true
@@ -55,7 +55,7 @@ pub service CalcServiceHandler {
     fn add(req: AddRequest) -> AddResponse fails { blooder.rpc.RpcError }
 }
 
-pub fn dispatch_calc_service(_ctx: blooder.rpc.Ctx, _src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { CalcServiceHandler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub fn dispatch_calc_service(_ctx: blooder.rpc.Ctx, _src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { CalcServiceHandler, blooder.rpc.Transport, std.tasks.Tasks } {
     false
 }
 `)
@@ -98,6 +98,30 @@ func TestWiringGeneratesMainHandlerAndEntrypoint(t *testing.T) {
 		if !strings.Contains(string(handler), want) {
 			t.Errorf("rpc/handler.blood missing %q:\n%s", want, handler)
 		}
+	}
+	mainJs, err := os.ReadFile(filepath.Join(root, "main_js.blood"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`@export("gd_init")`,
+		`@export("gd_deliver")`,
+		`@export("gd_pump")`,
+		"blooder.web.WebTransport",
+		"blooder.web.JsHost",
+		"godashapp.rpc.AppHandlerLive",
+		"godashapp.rpc.EntryPointLive",
+		"godashapp.rpc.EchoServer",
+		`blooder.web.web_init_with(["/pb.EchoService/ServerStream"])`,
+		"blooder.web.web_deliver(raw, data)",
+		"blooder.web.web_pump(raw, now_ms)",
+	} {
+		if !strings.Contains(string(mainJs), want) {
+			t.Errorf("main_js.blood missing %q:\n%s", want, mainJs)
+		}
+	}
+	if strings.Contains(string(mainJs), "DartTransport") || strings.Contains(string(mainJs), "blooder.dart_api") {
+		t.Errorf("main_js.blood must not reference the native transport:\n%s", mainJs)
 	}
 	entry, _ := os.ReadFile(filepath.Join(root, "rpc", "entrypoint.blood"))
 	if !strings.Contains(string(entry), "pub layer EntryPointLive: blooder.rpc.EntryPoint") {

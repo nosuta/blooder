@@ -130,8 +130,30 @@ without new evidence:
   `FreeBytesContainer`, which are extern forwards with no Blood-heap
   allocation; it needs no explicit registration. If a future export
   allocates on that thread, the entry wrapper adopts it automatically.
-- Native-only: the web target (Phase 5) has no dispatcher threads —
-  wasm is single-threaded and the JS host drives dispatch directly.
+- Web (Phase 5, done): no dispatcher threads — wasm is
+  single-threaded (`std.perf.now_ns` frozen at 0, `sleep` immediate,
+  cooperative tasks only within one export call; probe-verified).
+  The JS host (`web/worker.js`, classic worker — the unchanged Dart
+  bridge hardcodes `type: classic`) instantiates the module and
+  drives a delivery-driven shell (`web/web_shell.blood`): each
+  `gd_deliver` export runs the shared routing core (`handle_job`)
+  and the handler synchronously to completion inside the call, with
+  shell state in a `std.hot` box threaded as an opaque u64 handle
+  (the nostr-blood web pattern). Forced deviations from native:
+  reverse calls post the Push and fail rather than blocking for a
+  reply that can only arrive via a later delivery (`Ctx.web`); the
+  10s deadline cannot preempt a running handler (`gd_pump` scan is
+  parity-only); stream handlers burst their frames. Egress is the
+  `blooder.rpc.Transport` service: `DartTransport` natively,
+  `WebTransport` on web (stamps `Response.request_port`, pushes
+  stamp 0, posts via the `host_post` import). `bridge.c` /
+  `dart_api_dl.c` / `host_stub.c` are empty on wasm32
+  (`#ifndef __wasm32__`); the linker runs with `--allow-undefined`
+  (`wasmwrap/wasm-ld`) so shim symbols become host-stubbed imports
+  that are never called. The SharedArrayBuffer ring writer lives
+  in the JS host (Atomics there), per-frame envelope fallback
+  identical to godash; `web/shared_ring_layout.json` stays
+  byte-identical to godash's.
 - Supervisor channel discipline (smoke-verified, easy to get wrong):
   a Blood `Channel` closes when its last `Sink` is released, losing
   later signals — supervisor-held channels keep a keep-alive Sink for
@@ -154,7 +176,7 @@ without new evidence:
 |---|---|
 | `protoc-gen-blood-godash` | `<file>.godash.blood` handler/service + dispatcher, `<file>.hot.blood` packed path |
 | `protoc-gen-dart-godash` | Dart client (initially reused from ../godash; port last) |
-| `gen-blood-wiring` (+ `scripts/gen_proto.sh`) | app `main.blood`, `rpc/handler.blood`, dispatcher wiring; `scripts/gen_version.sh` for `version.dart` |
+| `gen-blood-wiring` (+ `scripts/gen_proto.sh`) | app `main.blood`, `main_js.blood` (web `gd_*` exports), `rpc/handler.blood`, dispatcher wiring; `scripts/gen_version.sh` for `version.dart` |
 
 Generated Blood handlers replace Go `*_server.go` — this is a breaking
 change for backend authors and gets a major version bump. The Dart client
@@ -183,7 +205,7 @@ Windows/Linux native were unsupported in godash and stay out of scope
 | `rpc/` | dispatch core: Call/CallSink, push, reverse calls, port cancel |
 | `pb/` | envelope types + marshal (hand-written, wire-compatible) |
 | `hotlayout/` | packed-layout computation shared with generators |
-| `web/` | wasm worker entry (last phase; JS host owns postMessage) |
+| `web/` | wasm worker: delivery-driven shell + `gd_*` exports, JS host (`worker.js`, owns postMessage + SAB ring writer), `shared_ring_layout.json` |
 | `cmd/protoc-gen-blood-godash/` | Blood protoc plugin |
 | `docs/TODO.md` | phased plan |
 
@@ -215,4 +237,20 @@ through the shareable `blooder.rpc.Handler` / `EntryPoint` services
 `gen_go_build_version` port); template app `_template/_blood`
 (echo/stream/hot/counter — counter in-memory, `bsqlite` swap-in
 documented) verified end-to-end via `tool/template_smoke.dart` in a
-temp workspace. Phase 5 (web) is next. See `docs/TODO.md`.
+temp workspace.
+
+Phase 5 (web) is in place since 2026-12-28: delivery-driven web
+shell (`web/web_shell.blood`, `gd_init/gd_deliver/gd_pump` exports,
+bare-runtime echo entry + generated `main_js.blood` for apps),
+`blooder.rpc.Transport` egress abstraction (DartTransport /
+WebTransport with request_port stamping), classic-worker JS host
+(`web/worker.js`) owning postMessage routing + the SharedArrayBuffer
+ring writer, and `scripts/build_web.sh`. Verified by 8 new native
+web-shell tests (host_stub log), `tool/web_smoke.mjs` against the
+bare wasm (envelope protocol + ring + fallback), and a template-app
+wasm build + node check (Init/Echo/ServerStream). Known web
+deviations: reverse calls fail after posting the Push, the 10s
+deadline cannot preempt, stream frames burst (see §6). SQLite/OPFS
+on web remains concord-blood's shim to compose (its TODO), not
+blooder's. Phases 6 (CLI rewrite) and 7 (consumers/parity) are
+next. See `docs/TODO.md`.

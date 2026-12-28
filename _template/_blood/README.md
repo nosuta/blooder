@@ -72,6 +72,26 @@ dart tool/template_smoke.dart /tmp/libgodashapp.dylib
 scripts/build_native.sh            # or --entry godashapp.initialize_dart_api
 ```
 
+## Web worker
+
+```sh
+# From a workspace containing blooder + this app (blooder repo root):
+scripts/build_web.sh --entry godashapp.gd_init --out build/web/worker.wasm
+```
+
+This builds the `wasm32-unknown-unknown` module from the generated
+`main_js.blood` (`gd_init/gd_deliver/gd_pump` exports) and copies
+blooder's `web/worker.js` beside it — deploy the pair together and
+point the Dart bridge's `workerUrl` at `worker.js`. The Dart side
+(bridge, SharedArrayBuffer opt-in via `Bridge.configure`) is
+unchanged from godash. Web dispatch is synchronous per delivery:
+reverse calls to Dart fail after posting their Push, the 10s unary
+deadline cannot preempt a running handler, and stream frames are
+delivered in one burst (see blooder AGENTS.md §6). There is no
+SQLite on web yet (concord-blood's OPFS shim composes later);
+`EntryPointLive.open` returning true without opening a database —
+as in this template — is the supported shape for now.
+
 ## Counter persistence
 
 `CounterServer` keeps its value in a `Mutex` in the layer state —

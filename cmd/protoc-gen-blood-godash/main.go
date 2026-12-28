@@ -697,7 +697,7 @@ func emitDispatcher(b *strings.Builder, ctx *genCtx, svc *protogen.Service) {
 	fmt.Fprintf(b, "/// Routes RpcRequests for %s. Returns false when no path matches\n", svc.Desc.FullName())
 	b.WriteString("/// (the caller then tries the next service or posts 404). The\n")
 	b.WriteString("/// Poster is borrowed; the caller finishes it exactly once.\n")
-	fmt.Fprintf(b, "pub fn %s(%s: blooder.rpc.Ctx, %s: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { %s, blooder.dart_api.DartApi, std.tasks.Tasks } {\n",
+	fmt.Fprintf(b, "pub fn %s(%s: blooder.rpc.Ctx, %s: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { %s, blooder.rpc.Transport, std.tasks.Tasks } {\n",
 		fnName, ctxParam, srcParam, handlerServiceName(svc))
 	malformed := `{ poster.emit(blooder.rpc.error_response(400, "malformed request")); return true }`
 	for _, m := range svc.Methods {
@@ -734,7 +734,7 @@ func emitReverseCallers(b *strings.Builder, ctx *genCtx, svc *protogen.Service) 
 		reqType := ctx.typeName(m.Input.Desc)
 		respType := ctx.typeName(m.Output.Desc)
 		fmt.Fprintf(b, "/// Reverse-calls Dart for %s and waits for the reply.\n", path)
-		fmt.Fprintf(b, "pub fn %s(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: %s) -> %s fails { blooder.rpc.RpcError } needs { blooder.dart_api.DartApi, std.tasks.Tasks } {\n", fnName, reqType, respType)
+		fmt.Fprintf(b, "pub fn %s(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: %s) -> %s fails { blooder.rpc.RpcError } needs { blooder.rpc.Transport, std.tasks.Tasks } {\n", fnName, reqType, respType)
 		fmt.Fprintf(b, "    let reply = blooder.rpc.reverse_call(ctx, src, blooder.pb.Push { type_: \"%s\", payload: req.marshal(), reverse_port: 0 })\n", path)
 		b.WriteString("    match reply {\n")
 		fmt.Fprintf(b, "        .Some(bytes) => %s.unmarshal(bytes.view_of()) catch { _ => fail blooder.rpc.RpcError { code: 400, message: \"malformed reverse response\" } },\n", respType)
@@ -748,7 +748,7 @@ func emitPushHelper(b *strings.Builder, ctx *genCtx, msg *protogen.Message, file
 	fnName := "send_" + snake(string(msg.Desc.Name()))
 	full := string(msg.Desc.FullName())
 	fmt.Fprintf(b, "/// Sends a %s to Dart as a fire-and-forget push.\n", msg.Desc.Name())
-	fmt.Fprintf(b, "pub fn %s(ctx: blooder.rpc.Ctx, msg: %s) -> bool needs { blooder.dart_api.DartApi } {\n", fnName, typeName)
+	fmt.Fprintf(b, "pub fn %s(ctx: blooder.rpc.Ctx, msg: %s) -> bool needs { blooder.rpc.Transport } {\n", fnName, typeName)
 	fmt.Fprintf(b, "    blooder.rpc.push(ctx, blooder.pb.Push { type_: \"%s\", payload: msg.marshal(), reverse_port: 0 })\n", full)
 	b.WriteString("}\n\n")
 }

@@ -105,7 +105,7 @@ pub shareable service CounterServiceHandler {
 /// Routes RpcRequests for pb.CounterService. Returns false when no path matches
 /// (the caller then tries the next service or posts 404). The
 /// Poster is borrowed; the caller finishes it exactly once.
-pub fn dispatch_counter_service(_ctx: blooder.rpc.Ctx, _src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { CounterServiceHandler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub fn dispatch_counter_service(_ctx: blooder.rpc.Ctx, _src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { CounterServiceHandler, blooder.rpc.Transport, std.tasks.Tasks } {
     if req.path == "/pb.CounterService/Increment" {
         let msg = IncrementRequest.unmarshal(req.payload.view_of()) catch { _ => { poster.emit(blooder.rpc.error_response(400, "malformed request")); return true } }
         let resp = CounterServiceHandler.increment(msg) catch { e => { poster.emit(blooder.rpc.error_response(e.code, e.message)); return true } }

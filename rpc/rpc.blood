@@ -21,13 +21,44 @@
 // the supervisor to execute. All response posting goes through a
 // `Poster` value (target port + optional collection sink for tests):
 // a fn callback cannot capture ambient services in Blood, so handler
-// code calls `poster.emit(...)`, whose DartApi need is declared on
-// the method.
+// code calls `poster.emit(...)`, whose Transport need is declared on
+// the method (DartTransport natively, blooder.web.WebTransport on
+// web — see the Transport service below).
 namespace blooder.rpc
 
 pub struct Poster {
     port: i64 = 0,
     sink: Option<std.sync.Sink<blooder.pb.Response>> = .None,
+}
+
+/// Frame transport: the single egress point for Response envelopes.
+/// Native posts through the Dart native port (DartTransport, below);
+/// the web worker posts through the JS host (blooder.web.WebTransport,
+/// which also stamps Response.request_port — native leaves it 0
+/// because the ReceivePort already identifies the call). Tests
+/// substitute a recording layer. Implementations marshal; callers
+/// pass the Response unstamped (request_port is the transport's to
+/// set).
+pub shareable service Transport {
+    fn post(port: i64, move resp: blooder.pb.Response) -> bool
+}
+
+/// Native transport over the Dart API DL shim: allocate in C, post
+/// the pointer, Dart frees through FreeBytesContainer (allocator
+/// contract, AGENTS.md §2). Port 0 is unregistered: post nothing,
+/// report false.
+pub layer DartTransport: Transport needs { blooder.dart_api.DartApi } {
+    fn post(port: i64, move resp: blooder.pb.Response) -> bool {
+        if port == 0i64 {
+            return false
+        }
+        let bytes = resp.marshal()
+        let addr = blooder.dart_api.DartApi.alloc_container(bytes.view_of())
+        if addr == 0i64 {
+            return false
+        }
+        blooder.dart_api.DartApi.post_pointer(port, addr)
+    }
 }
 
 /// Consumes the Poster, releasing its sink if any. Every Poster is
@@ -41,17 +72,13 @@ pub fn Poster.finish(move p: Poster) {
     }
 }
 
-pub fn Poster.emit(p: Poster, resp: blooder.pb.Response) needs { blooder.dart_api.DartApi } {
+pub fn Poster.emit(p: Poster, move resp: blooder.pb.Response) needs { Transport } {
     match p.sink {
         .Some(s) => {
             let _ = s.send(resp.clone())
         }
         .None => {
-            let bytes = resp.marshal()
-            let addr = blooder.dart_api.DartApi.alloc_container(bytes.view_of())
-            if addr != 0i64 {
-                let _ = blooder.dart_api.DartApi.post_pointer(p.port, addr)
-            }
+            let _ = Transport.post(p.port, move resp)
         }
     }
 }
@@ -60,7 +87,7 @@ pub fn Poster.emit(p: Poster, resp: blooder.pb.Response) needs { blooder.dart_ap
 /// Generated streaming dispatchers hand the Poster to the service
 /// handler, which emits each frame through here (godash's
 /// chan<- *core.Response shaped as a value instead of a channel).
-pub fn Poster.emit_payload(p: Poster, move payload: Vec<u8>) needs { blooder.dart_api.DartApi } {
+pub fn Poster.emit_payload(p: Poster, move payload: Vec<u8>) needs { Transport } {
     p.emit(blooder.pb.Response {
         kind: .RpcResponse(blooder.pb.RpcResponse { payload: payload }),
     })
@@ -108,6 +135,11 @@ pub struct Ctx {
     push_port: std.sync.Shared<std.sync.Atomic<i64>>,
     reverse_next: std.sync.Shared<std.sync.Atomic<i64>>,
     inbox: std.sync.Sink<CoreMsg>,
+    /// Web worker mode (blooder.web): single-threaded delivery-driven
+    /// dispatch cannot block a handler waiting for a Dart reply (the
+    /// reply arrives via a later host delivery), so reverse_call
+    /// posts the Push and reports failure instead of blocking.
+    web: bool = false,
 }
 
 /// Error returned by generated unary handlers (Phase 3 dispatchers
@@ -244,21 +276,15 @@ pub fn done_response() -> blooder.pb.Response {
     }
 }
 
-// Posts a Push to the Dart push port. Returns false when no push port
-// has been registered via Init (mirrors godash's nil pusher error).
-pub fn push(ctx: Ctx, move p: blooder.pb.Push) -> bool needs { blooder.dart_api.DartApi } {
-    let port = atomic_get(ctx.push_port)
-    if port == 0i64 {
-        return false
-    }
-    emit_to(port, blooder.pb.Response { kind: .Push(p) })
-    true
+// Posts a Push via the transport. Returns false when the transport
+// has no registered push destination (native: no Init push port yet,
+// mirroring godash's nil pusher error; web: always posts, stamped 0).
+pub fn push(ctx: Ctx, move p: blooder.pb.Push) -> bool needs { Transport } {
+    Transport.post(atomic_get(ctx.push_port), blooder.pb.Response { kind: .Push(p) })
 }
 
-priv fn emit_to(port: i64, resp: blooder.pb.Response) needs { blooder.dart_api.DartApi } {
-    let p = Poster { port: port, sink: .None }
-    p.emit(resp)
-    p.finish()
+priv fn emit_to(port: i64, move resp: blooder.pb.Response) needs { Transport } {
+    let _ = Transport.post(port, move resp)
 }
 
 // Blocks the calling handler task until Dart replies to a reverse call
@@ -267,12 +293,22 @@ priv fn emit_to(port: i64, resp: blooder.pb.Response) needs { blooder.dart_api.D
 // supervisor routes straight onto the pending sink — it never waits
 // behind a pool fork, so handlers blocked here cannot deadlock the
 // reply path.
-pub fn reverse_call(ctx: Ctx, src: std.tasks.CancelSource, move p: blooder.pb.Push) -> Option<Vec<u8>> needs { blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub fn reverse_call(ctx: Ctx, src: std.tasks.CancelSource, move p: blooder.pb.Push) -> Option<Vec<u8>> needs { Transport, std.tasks.Tasks } {
     let id = ctx.reverse_next.with { a => a.fetch_add(1i64, std.sync.Ordering.Relaxed) } + 1i64
+    let msg = blooder.pb.Push { type_: p.type_, payload: p.payload, reverse_port: id }
+    if ctx.web {
+        // Web delivery-driven dispatch cannot block for the reply (it
+        // arrives via a later host delivery). Post the Push so Dart
+        // can still react, then report failure — handlers surface
+        // "reverse call failed" like a native timeout. The eventual
+        // ReverseResponse is routed to no pending registration and
+        // answered with Done by the web shell.
+        let _ = push(ctx, msg)
+        return .None
+    }
     let ch = std.sync.Channel.new(1u64)
     let sink = ch.sink()
     inbox_send(ctx.inbox, CoreMsg.Register { id: id, sink: sink.share() })
-    let msg = blooder.pb.Push { type_: p.type_, payload: p.payload, reverse_port: id }
     if !push(ctx, msg) {
         inbox_send(ctx.inbox, CoreMsg.Unregister { id: id })
         sink.release()
@@ -333,7 +369,7 @@ priv fn bytes_of(s: str) -> Vec<u8> {
 /// frames `frame-N`, Push a tick to the push port, Ask reverse-calls
 /// Dart. App packages replace it by providing their generated
 /// dispatcher layer (Phase 3) instead of EchoHandlerLive.
-pub layer EchoHandlerLive: Handler needs { blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub layer EchoHandlerLive: Handler needs { Transport, std.tasks.Tasks } {
     fn handle(ctx: Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, move poster: Poster) {
     match req.path {
         "/echo.Echo/Ping" => poster.emit(blooder.pb.Response {
@@ -376,6 +412,13 @@ pub layer EchoHandlerLive: Handler needs { blooder.dart_api.DartApi, std.tasks.T
     }
 }
 
+/// Removes a port's inflight/warned-slow registry entries. The
+/// native supervisor unregisters inline on Done; the web shell's
+/// synchronous Done path uses this.
+pub fn unregister_port(state: std.sync.Shared<std.sync.Mutex<CoreState>>, port: i64) {
+    unregister(state, port)
+}
+
 priv fn unregister(state: std.sync.Shared<std.sync.Mutex<CoreState>>, port: i64) {
     let _ = state.with_mutex { mut s => {
         let _ = s.inflight.remove(port)
@@ -389,7 +432,7 @@ priv fn unregister(state: std.sync.Shared<std.sync.Mutex<CoreState>>, port: i64)
 /// RpcRequest returns a SpawnPlan for the supervisor to execute.
 /// Parse failures post Error and no Done (mirrors godash's generated
 /// RPC export).
-pub fn handle_job(state: std.sync.Shared<std.sync.Mutex<CoreState>>, push_port: std.sync.Shared<std.sync.Atomic<i64>>, data: [u8], move poster: Poster) -> SpawnPlan needs { blooder.dart_api.DartApi, EntryPoint } {
+pub fn handle_job(state: std.sync.Shared<std.sync.Mutex<CoreState>>, push_port: std.sync.Shared<std.sync.Atomic<i64>>, data: [u8], move poster: Poster) -> SpawnPlan needs { Transport, EntryPoint } {
     let req = blooder.pb.Request.unmarshal(data) catch {
         _ => {
             poster.emit(error_response(0, "malformed envelope"))
@@ -533,7 +576,7 @@ priv fn log_slow(info: SlowInfo) needs { std.sys.Stdio } {
 /// the handler, then signals completion. The done sink travels
 /// inside the input so the supervisor's done channel is never
 /// captured by a fork.
-priv fn run_handler(ctx: Ctx, move input: HandlerInput) needs { Handler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+priv fn run_handler(ctx: Ctx, move input: HandlerInput) needs { Handler, Transport, std.tasks.Tasks } {
     let HandlerInput { port, src, req, poster, done_sink } = input
     match move src {
         .Some(s2) => match move req {
@@ -578,7 +621,7 @@ priv fn run_handler(ctx: Ctx, move input: HandlerInput) needs { Handler, blooder
 /// (5s timeout doubles as the watchdog/deadline tick) and never
 /// returns on success paths — it runs for the process lifetime
 /// inside RunCore's scope, which keeps handler scopes alive.
-pub fn run_supervisor() needs { Handler, EntryPoint, blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+pub fn run_supervisor() needs { Handler, EntryPoint, Transport, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
     run_supervisor_inner([])
 }
 
@@ -586,11 +629,11 @@ pub fn run_supervisor() needs { Handler, EntryPoint, blooder.dart_api.DartApi, b
 /// registers the app's server-streaming paths so the watchdog scan
 /// exempts them from the unary deadline. The app's EntryPoint layer
 /// is provided alongside Handler by the wiring's RunCore.
-pub fn run_supervisor_with(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+pub fn run_supervisor_with(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, Transport, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
     run_supervisor_inner(move streaming_paths)
 }
 
-priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, blooder.dart_api.DartApi, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, Transport, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
     let core = std.sync.Shared.new_mutex(CoreState.new())
     for path in move streaming_paths {
         register_streaming_path(core, path)
@@ -604,6 +647,7 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
         push_port: push_port.share(),
         reverse_next: reverse_next.share(),
         inbox: inbox_ch.sink(),
+        web: false,
     }
     // Created outside the scope: the watcher fork borrows done_ch,
     // so it can only be released after the scope (which joins the
@@ -764,7 +808,7 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
     }
     done_keep.release()
     done_ch.release()
-    let Ctx { push_port: pp, reverse_next: rn, inbox } = ctx
+    let Ctx { push_port: pp, reverse_next: rn, inbox, web: _w } = ctx
     pp.release_atomic()
     rn.release_atomic()
     inbox.release()
@@ -797,7 +841,7 @@ priv fn recv_resp(ch: std.sync.Channel<blooder.pb.Response>) -> Option<blooder.p
 }
 
 test "rpc: Ping job routes to handler and echoes payload" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
+    provide { DartTransport, blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
@@ -806,6 +850,7 @@ test "rpc: Ping job routes to handler and echoes payload" {
             push_port: push_port.share(),
             reverse_next: std.sync.Shared.new_atomic(0i64),
             inbox: dummy_ch.sink(),
+            web: false,
         }
         let wire = blooder.pb.Request {
             port: 100,
@@ -846,7 +891,7 @@ test "rpc: Ping job routes to handler and echoes payload" {
             .None => assert false,
         }
 
-        let Ctx { push_port: pp, reverse_next: rn, inbox } = ctx
+        let Ctx { push_port: pp, reverse_next: rn, inbox, web: _w } = ctx
         pp.release_atomic()
         rn.release_atomic()
         inbox.release()
@@ -858,7 +903,7 @@ test "rpc: Ping job routes to handler and echoes payload" {
 }
 
 test "rpc: Cancel plan targets the registered port" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
+    provide { DartTransport, blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
@@ -914,7 +959,7 @@ test "rpc: Cancel plan targets the registered port" {
 }
 
 test "rpc: Init stores push port and reports entry failure" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
+    provide { DartTransport, blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
@@ -937,7 +982,7 @@ test "rpc: Init stores push port and reports entry failure" {
 }
 
 test "rpc: malformed envelope posts Error and no Done" {
-    provide { blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
+    provide { DartTransport, blooder.dart_api.DartApi, std.tasks.PoolTasks, NoopEntryPoint } {
         let core = std.sync.Shared.new_mutex(CoreState.new())
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
@@ -976,7 +1021,7 @@ test "rpc: scan_timeouts reports once and exempts streaming paths" {
 }
 
 test "rpc: EchoHandlerLive serves Ping through the Handler service" {
-    provide { EchoHandlerLive, blooder.dart_api.DartApi, std.tasks.PoolTasks } {
+    provide { EchoHandlerLive, DartTransport, blooder.dart_api.DartApi, std.tasks.PoolTasks } {
         let push_port = std.sync.Shared.new_atomic(0i64)
         let resp_ch: std.sync.Channel<blooder.pb.Response> = std.sync.Channel.unbounded()
         let dummy_ch: std.sync.Channel<CoreMsg> = std.sync.Channel.unbounded()
@@ -984,6 +1029,7 @@ test "rpc: EchoHandlerLive serves Ping through the Handler service" {
             push_port: push_port.share(),
             reverse_next: std.sync.Shared.new_atomic(0i64),
             inbox: dummy_ch.sink(),
+            web: false,
         }
         let src = std.tasks.CancelSource.new()
         let req = blooder.pb.RpcRequest { path: "/echo.Echo/Ping", payload: bytes_of("hello") }
@@ -995,7 +1041,7 @@ test "rpc: EchoHandlerLive serves Ping through the Handler service" {
             .None => assert false,
         }
         src.close()
-        let Ctx { push_port: pp, reverse_next: rn, inbox } = ctx
+        let Ctx { push_port: pp, reverse_next: rn, inbox, web: _w } = ctx
         pp.release_atomic()
         rn.release_atomic()
         inbox.release()

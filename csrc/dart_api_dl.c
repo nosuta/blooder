@@ -1,3 +1,10 @@
+// Native-only (blooder Phase 5): Dart API DL is meaningless on
+// wasm32-unknown-unknown. On wasm this file is empty; the
+// Dart_InitializeApiDL symbol stays undefined at link
+// (--allow-undefined) and becomes a JS-import stub the worker host
+// fills but never calls. See bridge.c.
+#ifndef __wasm32__
+
 /*
  * Copyright (c) 2020, the Dart project authors.  Please see the AUTHORS file
  * for details. All rights reserved. Use of this source code is governed by a
@@ -77,3 +84,5 @@ intptr_t Dart_InitializeApiDL(void* data) {
 
   return 0;
 }
+
+#endif /* __wasm32__ */

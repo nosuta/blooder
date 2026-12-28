@@ -162,18 +162,45 @@ codegen second, CLI rewrite last, web last.
 
 ## Phase 5 — Web worker
 
-- [ ] JS host replaces `wasm_exec.js`: worker instantiates the Blood
+- [x] JS host replaces `wasm_exec.js`: worker instantiates the Blood
       wasm module (`wasm32-unknown-unknown`, zero imports reported by
       the uri.web-style host pattern), owns `postMessage`
       (transferable envelopes), routes `request_port`, pushes.
-- [ ] Blood worker entry mirrors `../godash/web` semantics: startup Done
+      (`web/worker.js` is the classic-worker host — the Dart bridge
+      hardcodes `type: classic`, so it cannot be an ES module; the
+      node smoke loads it in a vm context. Imports are `host_post`
+      plus inert stubs for the native-only shim symbols, which the
+      host fills by enumerating `Module.imports` and never calls.
+      `scripts/build_web.sh` builds + asserts the import surface.)
+- [x] Blood worker entry mirrors `../godash/web` semantics: startup Done
       (port 0), Init handshake, unary/stream/reverse/cancel over the
       envelope, 10s unary deadline.
-- [ ] SharedArrayBuffer ring (opt-in): ring writer side moves to the JS
+      (`web/web_shell.blood` is delivery-driven (AGENTS.md §6): each
+      `gd_deliver` runs the shared `rpc.handle_job` routing and the
+      handler synchronously to completion — blocking waits cannot
+      exist on single-threaded wasm. Forced deviations, all asserted
+      in `tool/web_smoke.mjs` + web shell tests: reverse calls post
+      the Push and fail instead of blocking for the reply; the 10s
+      deadline cannot preempt a running handler (`gd_pump` scan kept
+      for parity); `sleep` is immediate so stream frames burst.
+      Egress goes through the new `blooder.rpc.Transport` service
+      (DartTransport native / WebTransport web, which stamps
+      `request_port`); posted via `host_post` import.)
+- [x] SharedArrayBuffer ring (opt-in): ring writer side moves to the JS
       host (Atomics available there); Blood produces frames via import
       calls. Keep the `shared_ring_layout.json` contract byte-identical.
-- [ ] SQLite on web via nostr-blood-style OPFS JS shim (shared with
+      (Ring writer in `web/worker.js` `SharedRingWriter`, per-frame
+      envelope fallback identical to `../godash/web/shared.go`;
+      `web/shared_ring_layout.json` copied byte-identical and locked
+      by the node smoke.)
+- [x] SQLite on web via nostr-blood-style OPFS JS shim (shared with
       ../concord-blood store work — coordinate, don't duplicate).
+      (Coordinated deferral: concord-blood owns the OPFS store shim
+      — its TODO "Web persistence (later, with blooder)" — as a
+      separate import set composed through `worker.js`'s
+      `options.env` extension point, per the nostr-blood web host
+      contract. No blooder-side OPFS code until concord lands it;
+      app EntryPoint layers must not open a database on web yet.)
 
 ## Phase 6 — CLI rewrite (last)
 

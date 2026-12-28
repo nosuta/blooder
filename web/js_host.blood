@@ -1,0 +1,44 @@
+// The JS host boundary for the web worker (Phase 5): the extern
+// service the wasm module imports from web/worker.js, plus the
+// Transport layer over it. Imports are fire-and-forget and must
+// never throw into wasm (the host reports failures by simply not
+// answering; the Dart bridge fails in-flight calls on timeout).
+//
+// Contract (lockstep with web/worker.js):
+//   host_post(port, bytes) — deliver one marshaled Response envelope
+//     stamped for `port`. The host routes it to the per-port
+//     SharedArrayBuffer ring when the request opted in (writing the
+//     ring itself — Atomics live on the JS side), else postMessage
+//     with a transferable ArrayBuffer.
+//   host_now_ms() — host wall clock in milliseconds, for deadline
+//     bookkeeping (std.perf.now_ns is frozen at 0 on
+//     wasm32-unknown-unknown).
+//
+// Natively (csrc/host_stub.c) both are recording stubs so the web
+// shell tests can assert exactly what the shell posted.
+namespace blooder.web
+
+shareable extern service JsHost {
+    fn post(port: i64, data: [u8]) -> i32 = "host_post"
+    fn now_ms() -> u64 = "host_now_ms"
+}
+
+/// Web Transport: stamps Response.request_port (native leaves it 0 —
+/// the ReceivePort identifies the call; on web the single global
+/// channel needs the stamp for routing) and posts the marshaled
+/// envelope through the JS host. Pushes are global: stamped 0
+/// regardless of the port argument, mirroring ../godash/web's
+/// webPusher. The port argument still routes ring delivery on the
+/// host side for handler frames.
+pub layer WebTransport: blooder.rpc.Transport needs { JsHost } {
+    fn post(port: i64, move resp: blooder.pb.Response) -> bool {
+        let stamp = match resp.kind {
+            .Push(_) => 0i64,
+            _ => port,
+        }
+        let blooder.pb.Response { kind, .. } = resp
+        let stamped = blooder.pb.Response { request_port: stamp, kind: kind }
+        let bytes = stamped.marshal()
+        JsHost.post(port, bytes.view_of()) == 0
+    }
+}

@@ -1,0 +1,39 @@
+// Wasm export surface for the bare blooder runtime (built-in echo
+// handler), per docs/TODO.md Phase 5. App packages get the same
+// gd_* exports from gen-blood-wiring's main_js.blood with their own
+// layers provided; both are driven by web/worker.js.
+//
+// The opaque state handle is a std.hot box slot (see web_shell.blood
+// web_claim): gd_init publishes a fresh shell and returns its slot;
+// every other export takes the handle as its first argument (0 =
+// initialize) and returns the same handle. The JS host threads the
+// BigInt handle through all calls and owns it between calls.
+namespace blooder.web
+
+/// Create a fresh shell state and post the startup Done (port 0).
+// No needs clause: like RunCore, the export wires its own provide
+// block (layers included); a needs clause would restrict it to
+// extern services only.
+@export("gd_init")
+pub fn gd_init() -> u64 {
+    provide { WebTransport, JsHost, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        web_init_with([])
+    }
+}
+
+/// Deliver one marshaled Request envelope; runs to completion
+/// (handler frames + Done posted via the host) before returning.
+@export("gd_deliver")
+pub fn gd_deliver(raw: u64, data: [u8]) -> u64 {
+    provide { WebTransport, JsHost, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        web_deliver(raw, data)
+    }
+}
+
+/// Watchdog/deadline scan hook (currently inert; see web_pump).
+@export("gd_pump")
+pub fn gd_pump(raw: u64, now_ms: u64) -> u64 {
+    provide { WebTransport, JsHost, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+        web_pump(raw, now_ms)
+    }
+}

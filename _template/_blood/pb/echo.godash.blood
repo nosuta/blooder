@@ -150,7 +150,7 @@ pub shareable service EchoServiceHandler {
 /// Routes RpcRequests for pb.EchoService. Returns false when no path matches
 /// (the caller then tries the next service or posts 404). The
 /// Poster is borrowed; the caller finishes it exactly once.
-pub fn dispatch_echo_service(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { EchoServiceHandler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub fn dispatch_echo_service(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { EchoServiceHandler, blooder.rpc.Transport, std.tasks.Tasks } {
     if req.path == "/pb.EchoService/Echo" {
         let msg = EchoRequest.unmarshal(req.payload.view_of()) catch { _ => { poster.emit(blooder.rpc.error_response(400, "malformed request")); return true } }
         let resp = EchoServiceHandler.echo(msg) catch { e => { poster.emit(blooder.rpc.error_response(e.code, e.message)); return true } }
@@ -174,7 +174,7 @@ pub shareable service CalcServiceHandler {
 /// Routes RpcRequests for pb.CalcService. Returns false when no path matches
 /// (the caller then tries the next service or posts 404). The
 /// Poster is borrowed; the caller finishes it exactly once.
-pub fn dispatch_calc_service(_ctx: blooder.rpc.Ctx, _src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { CalcServiceHandler, blooder.dart_api.DartApi, std.tasks.Tasks } {
+pub fn dispatch_calc_service(_ctx: blooder.rpc.Ctx, _src: std.tasks.CancelSource, req: blooder.pb.RpcRequest, poster: blooder.rpc.Poster) -> bool needs { CalcServiceHandler, blooder.rpc.Transport, std.tasks.Tasks } {
     if req.path == "/pb.CalcService/Add" {
         let msg = AddRequest.unmarshal(req.payload.view_of()) catch { _ => { poster.emit(blooder.rpc.error_response(400, "malformed request")); return true } }
         let resp = CalcServiceHandler.add(msg) catch { e => { poster.emit(blooder.rpc.error_response(e.code, e.message)); return true } }
