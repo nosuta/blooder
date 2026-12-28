@@ -1,0 +1,111 @@
+// `godash upgrade`: refresh the blooder dependency, then re-run
+// prepare. Behavior by dependency type (detected from the app's
+// package.blood):
+//   - .Path dep: `git pull` in the blooder checkout (auto-cloned
+//     from $BLOODER_REPO or the canonical URL when missing, unless
+//     $BLOODER_NO_PROVISION=1 — godash provision.go parity)
+//   - .Git dep: `blood pkg update blooder`, then prepare
+// After upgrading, regenerated files are committed when the project
+// is a git working tree (godash parity).
+namespace godash
+
+fn git_out(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    match run_capture_quiet("git", args, dir) {
+        .Some(s) => s.trim().clone(),
+        .None => "",
+    }
+}
+
+fn git_ok(dir: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    match run_capture_quiet("git", args, dir) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Clones blooder into `dest` when a path dependency's checkout is
+/// missing. Returns the dest on success, "" on failure/skip.
+fn provision_blooder(dest: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if env_var("BLOODER_NO_PROVISION").trim() == "1" {
+        err_line("godash upgrade: ${dest} is missing and BLOODER_NO_PROVISION=1; clone blooder there manually")
+        return ""
+    }
+    let repo = {
+        let from_env = env_var("BLOODER_REPO").trim().clone()
+        if from_env.len() > 0u64 {
+            from_env
+        } else {
+            "https://github.com/nosuta/blooder.git".clone()
+        }
+    }
+    let reference = env_var("BLOODER_REF").trim().clone()
+    let args: Vec<str> = ["clone".clone(), "--depth=1".clone()]
+    if reference.len() > 0u64 {
+        args.push("--branch".clone())
+        args.push(reference)
+    }
+    args.push(repo)
+    args.push(dest.clone())
+    let parent = parent_of(dest)
+    if parent.len() > 0u64 {
+        mkdir_p(parent)
+    }
+    if run_task("Provision blooder checkout", "git", args, "") {
+        dest.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn run_upgrade(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let pkg_text = match read_text_opt(join_path(ctx.root, "package.blood")) {
+        .Some(t) => t,
+        .None => {
+            err_line("godash upgrade: no package.blood in ${ctx.root}")
+            return 1u8
+        }
+    }
+    let (kind, value) = blooder_dep_kind(pkg_text)
+    if kind == "path" {
+        let module_dir = resolve_relative(ctx.root, value.clone())
+        if !is_file(join_path(module_dir.clone(), "package.blood")) {
+            let provisioned = provision_blooder(module_dir.clone())
+            if provisioned.len() == 0u64 {
+                return 1u8
+            }
+            module_dir = provisioned
+        }
+        if is_dir(join_path(module_dir.clone(), ".git")) {
+            if !run_task("Pull blooder", "git", ["pull".clone(), "--ff-only".clone()], module_dir.clone()) {
+                return 1u8
+            }
+        } else {
+            err_line("godash upgrade: ${module_dir} is not a git checkout; skipping pull")
+        }
+    } else if kind == "git" {
+        if !run_task("Update blooder package", "blood", ["pkg".clone(), "update".clone(), "blooder".clone()], ctx.root.clone()) {
+            return 1u8
+        }
+    } else {
+        err_line("godash upgrade: cannot detect the blooder dependency in package.blood (expected a .Path or .Git dep)")
+        return 1u8
+    }
+    let code = run_prepare(ctx)
+    if code != 0u8 {
+        return code
+    }
+    if is_dir(join_path(ctx.root, ".git")) {
+        let _ = git_ok(ctx.root.clone(), ["add".clone(), "-A".clone()])
+        let _ = git_ok(ctx.root.clone(), [
+            "-c".clone(),
+            "user.name=godash".clone(),
+            "-c".clone(),
+            "user.email=godash@nosuta.local".clone(),
+            "commit".clone(),
+            "-m".clone(),
+            "Upgrade blooder (godash upgrade)".clone(),
+        ])
+        out_line("✓ Upgrade committed")
+    }
+    0u8
+}

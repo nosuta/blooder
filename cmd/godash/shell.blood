@@ -1,0 +1,138 @@
+// Subprocess and output helpers: the Blood counterpart of godash's
+// shell.go runners. Where godash generated /bin/sh scripts and ran
+// them with a spinner, blooder calls std.sys.Process directly with
+// argv arrays (no shell quoting hazards); /bin/sh is still used for
+// the few genuinely shell-shaped operations (find-based listings,
+// rm -rf, sourcing scripts/wasm-env.sh for the web build).
+namespace godash
+
+/// Command context threaded through the build commands: project
+/// root ("" or "." means the process cwd) and the Go binary used
+/// for the interim Go codegen plugins (godash's --go flag parity).
+pub struct Ctx {
+    pub root: str = "",
+    pub go_bin: str = "go",
+}
+
+pub fn out_text(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(s) catch { _ => () }
+}
+
+pub fn out_line(s: str) needs { std.sys.Stdio } {
+    out_text(s)
+    out_text("\n")
+}
+
+pub fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn make_command(program: str, args: Vec<str>, cwd: str, inherit: bool) -> std.sys.Command {
+    let streams = match inherit {
+        true => (std.sys.Stream.Inherit, std.sys.Stream.Inherit),
+        false => (std.sys.Stream.Capture, std.sys.Stream.Capture),
+    }
+    std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: streams.0,
+        stderr: streams.1,
+        timeout_ns: 0,
+    }
+}
+
+/// Runs a command capturing output. On success returns the captured
+/// stdout; on any failure prints the child's output to stderr
+/// (godash's buffered-output-on-failure behavior) and returns None.
+pub fn run_capture(program: str, args: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = make_command(program, args, cwd, false)
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            if output.stdout.len() > 0u64 {
+                err_line(output.stdout)
+            }
+            if output.stderr.len() > 0u64 {
+                err_line(output.stderr)
+            }
+            return .None
+        }
+        std.sys.IoError { .. } => {
+            err_line("godash: failed to run ${program}")
+            return .None
+        }
+    }
+    .Some(output.stdout)
+}
+
+/// Runs a command, printing a godash-style ✓/✗ task line. Returns
+/// success. No spinner (cosmetic deviation from godash).
+pub fn run_task(label: str, program: str, args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    match run_capture(program, args, cwd) {
+        .Some(_) => {
+            out_line("✓ ${label}")
+            true
+        }
+        .None => {
+            err_line("✗ ${label}")
+            false
+        }
+    }
+}
+
+/// Runs /bin/sh -c <script> as a task (pipelines, find, rm -rf,
+/// sourcing the wasm env). Prefer argv runs elsewhere.
+pub fn run_sh_task(label: str, cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    run_task(label, "/bin/sh", ["-c", script.clone()], cwd)
+}
+
+/// Runs a command inheriting stdin/stdout/stderr (long-running
+/// interactive commands such as `flutter run`). Returns false on
+/// failure; the child's own output already went to the terminal.
+pub fn run_inherit(program: str, args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = make_command(program, args, cwd, true)
+    let _output = std.sys.Process.run(cmd) catch {
+        _ => return false,
+    }
+    true
+}
+
+/// Whether a tool can be spawned at all (doctor probes): a child
+/// that ran and exited nonzero still counts as present.
+pub fn tool_present(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = make_command(program, args, "", false)
+    let _output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return true,
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+/// POSIX single-quote wrapping (godash shellQuote).
+pub fn shell_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+/// `rm -rf -- <path>` via sh (std.sys.Fs has no remove).
+pub fn rm_rf(path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    run_sh_task("Remove ${path}", "", "rm -rf -- ${shell_quote(path)}")
+}
+
+/// Runs a task whose label is only printed on failure (quiet probes
+/// like `git describe` use run_capture directly instead).
+pub fn run_quiet(program: str, args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    match run_capture(program, args, cwd) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Capture without printing anything on failure (expected-failure
+/// probes: plain `git commit` before the identity fallback, etc.).
+pub fn run_capture_quiet(program: str, args: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = make_command(program, args, cwd, false)
+    let output = std.sys.Process.run(cmd) catch {
+        _ => return .None,
+    }
+    .Some(output.stdout)
+}

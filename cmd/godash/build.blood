@@ -1,0 +1,506 @@
+// Build commands: `godash lib`, `godash web`, `godash android`,
+// `godash ios`, `godash macos`. Native libraries are produced with
+// `blood build` subprocesses (the scripts/build_native.sh /
+// build_web.sh logic, inlined); Flutter invocations forward extra
+// flags the way godash does.
+//
+// Deviations from godash v1: Android is arm64-only (Blood has no
+// android-x64 target yet — `--target-platform android-x64` fails
+// with a clear error instead of silently dropping the ABI).
+namespace godash
+
+/// The trailing arguments Flutter should receive: everything after
+/// a literal "--", else everything (godash splitPassthrough).
+pub fn split_passthrough(args: Vec<str>) -> Vec<str> {
+    // Godash semantics: a literal "--" discards everything before
+    // it; without one, every argument is forwarded.
+    let out: Vec<str> = []
+    let past = false
+    for arg in args.view_of() {
+        if past {
+            out.push(arg.clone())
+        } else if arg == "--" {
+            past = true
+            out.clear()
+        } else {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+pub fn pass_has_flag(args: Vec<str>, flag: str) -> bool {
+    for arg in args.view_of() {
+        if arg == flag || arg.starts_with("${flag}=") {
+            return true
+        }
+    }
+    false
+}
+
+fn blood_build(ctx: Ctx, entry: str, extra_args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let all: Vec<str> = ["build".clone(), entry.clone()]
+    for a in extra_args.view_of() {
+        all.push(a.clone())
+    }
+    run_task("blood build ${entry}", "blood", all, ctx.root.clone())
+}
+
+/// Best-effort variant: child output on failure is dropped (the
+/// caller prints its own warning).
+fn blood_build_try(ctx: Ctx, entry: str, extra_args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let all: Vec<str> = ["build".clone(), entry.clone()]
+    let grown = all
+    for a in extra_args.view_of() {
+        grown.push(a.clone())
+    }
+    match run_capture_quiet("blood", grown, ctx.root.clone()) {
+        .Some(_) => {
+            out_line("✓ blood build ${entry}")
+            true
+        }
+        .None => false,
+    }
+}
+
+fn mkdir_native(ctx: Ctx, target: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // Absolute: returned paths feed subprocesses running with
+    // cwd=root, where a root-prefixed relative path would double up.
+    let dir = absolutize(join_path(join_path(ctx.root, "build/native"), target))
+    mkdir_p(dir.clone())
+    dir
+}
+
+/// Copies a built artifact into the Flutter plugin dir when the
+/// project materialised one (.godash/native_internal/...), the way
+/// godash's materialised native_internal worked. Best-effort.
+fn copy_to_plugin(ctx: Ctx, src: str, plugin_rel: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let plugin_dir = join_path(ctx.root, plugin_rel)
+    if !is_dir(plugin_dir) {
+        return true
+    }
+    run_quiet("/bin/sh", ["-c", "cp -R ${shell_quote(src)} ${shell_quote(plugin_dir)}/"], "")
+}
+
+/// `godash lib macos`: cdylib + staticlib + xcframework.
+pub fn lib_macos(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let app = app_package_name(ctx.root)
+    let lib = lib_name(ctx.root)
+    if app.len() == 0u64 {
+        err_line("godash lib macos: no package name in package.blood")
+        return false
+    }
+    let dir = mkdir_native(ctx, "macos")
+    let headers_dir = "${dir}/Headers"
+    mkdir_p(headers_dir.clone())
+    let header = "${headers_dir}/${lib}.h"
+    let dylib = "${dir}/${lib}.dylib"
+    let archive = "${dir}/${lib}.a"
+    let entry = "${app}.initialize_dart_api"
+    if !blood_build(ctx, entry.clone(), ["--emit".clone(), "cdylib".clone(), "--emit-header".clone(), header.clone(), "-o".clone(), dylib.clone()]) {
+        return false
+    }
+    // Staticlib + xcframework are best-effort: Blood 0.0.25's
+    // staticlib C compile hardcodes the MacOSX15.sdk sysroot, which
+    // newer CLT installs lack (the cdylib path above is unaffected).
+    // The dylib is the deliverable; warn and continue without .a.
+    let built_static = blood_build_try(ctx, entry.clone(), ["--emit".clone(), "staticlib".clone(), "-o".clone(), archive.clone()])
+    if !built_static || !is_file(archive.clone()) || !is_file(header.clone()) {
+        err_line("godash lib macos: warning: staticlib skipped (needs the MacOSX15.sdk sysroot); ${lib}.dylib built")
+        return true
+    }
+    let framework = "${dir}/${lib}.xcframework"
+    let _ = rm_rf(framework)
+    if !run_task(
+        "xcodebuild -create-xcframework (macos)",
+        "xcodebuild",
+        ["-create-xcframework".clone(), "-library".clone(), archive.clone(), "-headers".clone(), headers_dir.clone(), "-output".clone(), framework.clone()],
+        ctx.root.clone(),
+    ) {
+        return false
+    }
+    copy_to_plugin(ctx, archive, ".godash/native_internal/macos")
+    copy_to_plugin(ctx, header, ".godash/native_internal/macos/Headers")
+    copy_to_plugin(ctx, framework, ".godash/native_internal/macos")
+    true
+}
+
+/// `godash lib ios`: device + simulator staticlibs + xcframework.
+pub fn lib_ios(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let app = app_package_name(ctx.root)
+    let lib = lib_name(ctx.root)
+    if app.len() == 0u64 {
+        err_line("godash lib ios: no package name in package.blood")
+        return false
+    }
+    let dir = mkdir_native(ctx, "ios")
+    let headers_dir = "${dir}/Headers"
+    mkdir_p(headers_dir.clone())
+    let header = "${headers_dir}/${lib}.h"
+    // Canonical archive name: xcodebuild derives the xcframework
+    // library identifier from the file stem, and stems containing
+    // "-" (e.g. libdemoapp-ios-arm64) are rejected as invalid.
+    // The simulator slice keeps its suffixed name alongside; the
+    // xcframework carries the device slice (godash parity).
+    let device = "${dir}/${lib}.a"
+    let sim_dir = join_path(dir.clone(), "sim")
+    mkdir_p(sim_dir.clone())
+    let sim = "${sim_dir}/${lib}-ios-sim-arm64.a"
+    let entry = "${app}.initialize_dart_api"
+    if !blood_build(ctx, entry.clone(), ["--emit".clone(), "staticlib".clone(), "--target".clone(), "ios-arm64".clone(), "--emit-header".clone(), header.clone(), "-o".clone(), device.clone()]) {
+        return false
+    }
+    if !blood_build(ctx, entry.clone(), ["--emit".clone(), "staticlib".clone(), "--target".clone(), "ios-sim-arm64".clone(), "-o".clone(), sim.clone()]) {
+        return false
+    }
+    let framework = "${dir}/${lib}.xcframework"
+    let _ = rm_rf(framework)
+    if !run_task(
+        "xcodebuild -create-xcframework (ios)",
+        "xcodebuild",
+        [
+            "-create-xcframework".clone(),
+            "-library".clone(),
+            device.clone(),
+            "-headers".clone(),
+            headers_dir.clone(),
+            "-output".clone(),
+            framework.clone(),
+        ],
+        ctx.root.clone(),
+    ) {
+        return false
+    }
+    copy_to_plugin(ctx, framework, ".godash/native_internal/ios")
+    true
+}
+
+/// `godash lib android`: arm64-v8a shared library (x86_64 has no
+/// Blood target yet; see file header).
+pub fn lib_android(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let app = app_package_name(ctx.root)
+    let lib = lib_name(ctx.root)
+    if app.len() == 0u64 {
+        err_line("godash lib android: no package name in package.blood")
+        return false
+    }
+    let dir = absolutize(join_path(join_path(ctx.root, "build/android"), "arm64-v8a"))
+    mkdir_p(dir.clone())
+    let so = "${dir}/${lib}.so"
+    if !blood_build(ctx, "${app}.initialize_dart_api", [
+        "--emit".clone(),
+        "cdylib".clone(),
+        "--target".clone(),
+        "android-arm64".clone(),
+        "-o".clone(),
+        so.clone(),
+    ]) {
+        return false
+    }
+    copy_to_plugin(ctx, so, ".godash/native_internal/android/src/main/jniLibs/arm64-v8a")
+    true
+}
+
+/// Builds the web worker wasm to `dest` (project-relative) by
+/// sourcing blooder's scripts/wasm-env.sh (BLOOD_CC wasmwrap +
+/// wasm-ld wrapper live in the module dir).
+pub fn build_web_wasm(ctx: Ctx, dest: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let app = app_package_name(ctx.root)
+    if app.len() == 0u64 {
+        err_line("godash lib web: no package name in package.blood")
+        return false
+    }
+    let module_dir = absolutize(blooder_module_dir(ctx.root))
+    let cc_wrap = join_path(module_dir.clone(), "wasmwrap/clang")
+    if !is_file(cc_wrap.clone()) {
+        err_line("godash lib web: ${cc_wrap} not found (blooder module dir: ${module_dir})")
+        return false
+    }
+    let parent = parent_of(dest)
+    if parent.len() > 0u64 {
+        mkdir_p(join_path(ctx.root, parent))
+    }
+    // Inline the wasm env instead of sourcing scripts/wasm-env.sh:
+    // under `sh -c`, $0 is the shell name, not the script path, so
+    // the script's blooder_root resolution breaks (BLOOD_CC=/wasmwrap).
+    let ld_wrap = join_path(module_dir.clone(), "wasmwrap/wasm-ld")
+    let script = "export WASI_SDK=\"$${WASI_SDK:-$$HOME/.local/wasi-sdk-35.0-arm64-macos}\" && export BLOOD_CC=${shell_quote(cc_wrap)} && export BLOOD_WASM_LD=${shell_quote(ld_wrap)} && blood build ${app}.gd_init --target wasm32-unknown-unknown --emit cdylib -o ${shell_quote(dest)}"
+    run_sh_task("Build web worker wasm", ctx.root.clone(), script)
+}
+
+/// `godash lib web`: worker wasm + worker.js under build/web/.
+pub fn lib_web(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !build_web_wasm(ctx, "build/web/worker.wasm") {
+        return false
+    }
+    if !write_text_file(join_path(ctx.root, "build/web/worker.js"), worker_js()) {
+        err_line("godash lib web: failed to write build/web/worker.js")
+        return false
+    }
+    out_line("✓ build/web/worker.wasm (+ worker.js)")
+    true
+}
+
+/// `godash lib <target>`.
+pub fn run_lib(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        err_line("usage: godash lib <android|ios|macos|web>")
+        return 1u8
+    }
+    let ok = match args[0].clone() {
+        "android" => lib_android(ctx),
+        "ios" => lib_ios(ctx),
+        "macos" => lib_macos(ctx),
+        "web" => lib_web(ctx),
+        _ => {
+            err_line("godash lib: unknown target \"${args[0]}\"")
+            false
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// `godash web [build|run] [flutter flags...]`.
+pub fn run_web(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let mode = "build".clone()
+    let rest: Vec<str> = []
+    rest = args.clone()
+    if args.len() > 0u64 && !args[0].starts_with("-") {
+        mode = args[0].clone()
+        rest = []
+        for i in 1u64..args.len() {
+            rest.push(args[i].clone())
+        }
+    }
+    let forwarded = split_passthrough(rest)
+    if mode == "run" && (pass_has_flag(forwarded.clone(), "-d") || pass_has_flag(forwarded.clone(), "--device-id")) {
+        err_line("godash web run: the web target always uses -d web-server; remove the device flag")
+        return 1u8
+    }
+    if mode != "build" && mode != "run" {
+        err_line("godash web: unknown mode \"${mode}\" (expected build or run)")
+        return 1u8
+    }
+    if !run_proto(ctx) {
+        return 1u8
+    }
+    mkdir_p(join_path(ctx.root, "web"))
+    if !build_web_wasm(ctx, "web/worker.wasm") {
+        return 1u8
+    }
+    if !ensure_web_assets(ctx.root) {
+        return 1u8
+    }
+    if mode == "build" {
+        if is_file(join_path(ctx.root, "pubspec.yaml")) && !write_version_dart(ctx.root) {
+            return 1u8
+        }
+        let fargs: Vec<str> = ["build".clone(), "web".clone(), "--release".clone()]
+        for a in forwarded.view_of() {
+            fargs.push(a.clone())
+        }
+        if !run_task("Build for web", "flutter", fargs, ctx.root.clone()) {
+            return 1u8
+        }
+        0u8
+    } else {
+        let fargs: Vec<str> = ["run".clone(), "-d".clone(), "web-server".clone()]
+        for a in forwarded.view_of() {
+            fargs.push(a.clone())
+        }
+        if run_inherit("flutter", fargs, ctx.root.clone()) { 0u8 } else { 1u8 }
+    }
+}
+
+/// Parsed `godash android` arguments (godash parity subset).
+pub struct AndroidOpts {
+    pub mode: str = "apk",
+    pub split: bool = false,
+    pub platforms: Vec<str> = [],
+    pub error: str = "",
+}
+
+/// Parses platforms list, validating against Blood-supported ABIs.
+pub fn parse_android_platforms(raw: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let err = "".clone()
+    for part in raw.split(",").view_of() {
+        let platform = part.trim().clone()
+        if platform.len() == 0u64 {
+            continue
+        }
+        if platform == "android-x64" {
+            err = "android-x64 is not supported: Blood has no android-x64 target yet (arm64-v8a only)".clone()
+            return (out, err)
+        }
+        if platform != "android-arm64" {
+            err = "unsupported target platform \"${platform}\" (expected android-arm64)".clone()
+            return (out, err)
+        }
+        let seen = false
+        for existing in out.view_of() {
+            if existing == platform {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(platform)
+        }
+    }
+    if out.len() == 0u64 && err.len() == 0u64 {
+        err = "--target-platform needs at least one of android-arm64".clone()
+    }
+    (out, err)
+}
+
+pub fn parse_android_args(args: Vec<str>) -> AndroidOpts {
+    let opts = AndroidOpts { mode: "apk".clone(), split: false, platforms: [], error: "".clone() }
+    let mode_set = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--split-per-abi" {
+            opts.split = true
+        } else if arg == "--target-platform" || arg.starts_with("--target-platform=") {
+            let raw = if arg.starts_with("--target-platform=") {
+                arg.split("=")[1].clone()
+            } else {
+                "".clone()
+            }
+            if raw.len() == 0u64 && !arg.contains("=") {
+                if i + 1u64 >= args.len() {
+                    opts.error = "--target-platform needs a comma-separated value".clone()
+                    return opts
+                }
+                i += 1u64
+                raw = args[i].clone()
+            }
+            let (platforms, perr) = parse_android_platforms(raw)
+            if perr.len() > 0u64 {
+                opts.error = perr
+                return opts
+            }
+            opts.platforms = platforms
+        } else if arg.starts_with("-") {
+            opts.error = "unknown flag \"${arg}\"".clone()
+            return opts
+        } else {
+            if mode_set {
+                opts.error = "unexpected argument \"${arg}\"".clone()
+                return opts
+            }
+            mode_set = true
+            opts.mode = arg.clone()
+        }
+        i += 1u64
+    }
+    if opts.mode == "appbundle" || opts.mode == "aab" || opts.mode == "bundle" {
+        opts.mode = "appbundle".clone()
+        if opts.split {
+            opts.error = "--split-per-abi is only supported for apk builds".clone()
+        }
+    } else if opts.mode != "apk" {
+        opts.error = "unknown mode \"${opts.mode}\" (expected apk or appbundle)".clone()
+    }
+    opts
+}
+
+/// `godash android [apk|appbundle] [flags]`.
+pub fn run_android(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let opts = parse_android_args(args)
+    if opts.error.len() > 0u64 {
+        err_line("godash android: ${opts.error}")
+        return 1u8
+    }
+    if !run_proto(ctx) {
+        return 1u8
+    }
+    if is_file(join_path(ctx.root, "pubspec.yaml")) && !write_version_dart(ctx.root) {
+        return 1u8
+    }
+    if !lib_android(ctx) {
+        return 1u8
+    }
+    let fargs: Vec<str> = ["build".clone(), opts.mode.clone(), "--release".clone(), "--dart-define-from-file=core.env".clone()]
+    if opts.split {
+        fargs.push("--split-per-abi".clone())
+    }
+    if opts.platforms.len() > 0u64 {
+        let csv = opts.platforms[0].clone()
+        for i in 1u64..opts.platforms.len() {
+            csv = "${csv},${opts.platforms[i]}"
+        }
+        fargs.push("--target-platform".clone())
+        fargs.push(csv)
+    }
+    if !run_task("Build Android ${opts.mode}", "flutter", fargs, ctx.root.clone()) {
+        return 1u8
+    }
+    0u8
+}
+
+/// `godash ios` (release build).
+pub fn run_ios(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !run_proto(ctx) {
+        return 1u8
+    }
+    if is_file(join_path(ctx.root, "pubspec.yaml")) && !write_version_dart(ctx.root) {
+        return 1u8
+    }
+    if !lib_ios(ctx) {
+        return 1u8
+    }
+    if !run_task("Build iOS", "flutter", ["build".clone(), "ios".clone(), "--release".clone(), "--dart-define-from-file=core.env".clone()], ctx.root.clone()) {
+        return 1u8
+    }
+    0u8
+}
+
+/// `godash macos [build|run]` (default: run).
+pub fn run_macos(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let mode = "run".clone()
+    if args.len() > 0u64 {
+        mode = args[0].clone()
+    }
+    if mode != "build" && mode != "run" {
+        err_line("godash macos: unknown mode \"${mode}\" (expected build or run)")
+        return 1u8
+    }
+    if !run_proto(ctx) {
+        return 1u8
+    }
+    if !lib_macos(ctx) {
+        return 1u8
+    }
+    if mode == "build" {
+        if is_file(join_path(ctx.root, "pubspec.yaml")) && !write_version_dart(ctx.root) {
+            return 1u8
+        }
+        if !run_task("Build macOS", "flutter", ["build".clone(), "macos".clone(), "--debug".clone(), "--dart-define-from-file=core.env".clone()], ctx.root.clone()) {
+            return 1u8
+        }
+        0u8
+    } else {
+        if run_inherit("flutter", ["run".clone(), "-d".clone(), "macos".clone(), "--dart-define-from-file=core.env".clone()], ctx.root.clone()) {
+            0u8
+        } else {
+            1u8
+        }
+    }
+}
+
+test "build: split_passthrough" {
+    assert split_passthrough(["a".clone(), "--".clone(), "b".clone()]).len() == 1u64
+    assert split_passthrough(["a".clone()]).len() == 1u64
+}
+
+test "build: parse_android_args validates platforms" {
+    let ok = parse_android_args(["apk".clone()])
+    assert ok.error == ""
+    assert ok.mode == "apk"
+    let bad = parse_android_args(["apk".clone(), "--target-platform".clone(), "android-x64".clone()])
+    assert bad.error.len() > 0u64
+    let arm = parse_android_args(["--target-platform=android-arm64".clone()])
+    assert arm.error == ""
+    assert arm.platforms.len() == 1u64
+}

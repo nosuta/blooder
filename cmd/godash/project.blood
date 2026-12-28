@@ -1,0 +1,287 @@
+// Project context resolution: the Blood counterpart of godash's
+// project.go loadProjectEnv, adapted to the blooder consumption
+// model (pub.dev Dart + tagged Blood package; no Go module graph).
+//
+// Godash source resolution order (preserved, names adapted):
+//   $BLOODER_MODULE_DIR env
+//   > BLOODER_PATH in custom.mk
+//   > ../blooder (path-dependency sibling checkout)
+//   > Blood package cache ($BLOOD_PKG_CACHE or ~/.cache/blood/v1/pkgs)
+namespace godash
+
+/// Byte index of the first occurrence of `needle` (ASCII) in `s`,
+/// or -1. Byte scanning is UTF-8-safe for ASCII needles.
+pub fn byte_index_of(s: str, needle: str) -> i64 {
+    let hay = str_bytes(s)
+    let ndl = str_bytes(needle)
+    if ndl.len() == 0u64 {
+        return 0i64
+    }
+    if hay.len() < ndl.len() {
+        return -1i64
+    }
+    let i: u64 = 0u64
+    while i + ndl.len() <= hay.len() {
+        let j: u64 = 0u64
+        let same = true
+        while j < ndl.len() {
+            if hay[i + j] != ndl[j] {
+                same = false
+                break
+            }
+            j += 1u64
+        }
+        if same {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// The first "..."-quoted string at or after byte offset `from`.
+pub fn quoted_after(s: str, from: i64) -> str {
+    let bytes = str_bytes(s)
+    let i: u64 = if from > 0i64 { from.to_u64() } else { 0u64 }
+    while i < bytes.len() && bytes[i] != 34u8 {
+        i += 1u64
+    }
+    if i >= bytes.len() {
+        return ""
+    }
+    let start = i + 1u64
+    let end = start
+    while end < bytes.len() && bytes[end] != 34u8 {
+        end += 1u64
+    }
+    if end > bytes.len() {
+        end = bytes.len()
+    }
+    std.text.from_utf8_lossy(bytes.view_of()[start..end])
+}
+
+/// Parses a KEY=VALUE / KEY := VALUE file (core.env, custom.mk,
+/// .godash-template): comments and blank lines ignored.
+pub fn parse_env_text(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let sep = byte_index_of(line, ":=")
+        let (key, value) = if sep >= 0i64 {
+            let k = std.text.from_utf8_lossy(str_bytes(line).view_of()[0u64..sep.to_u64()])
+            let vpart = std.text.from_utf8_lossy(str_bytes(line).view_of()[(sep.to_u64() + 2u64)..])
+            (k.trim().clone(), vpart.trim().clone())
+        } else {
+            let eq = byte_index_of(line, "=")
+            if eq < 0i64 {
+                continue
+            }
+            let k = std.text.from_utf8_lossy(str_bytes(line).view_of()[0u64..eq.to_u64()])
+            let vpart = std.text.from_utf8_lossy(str_bytes(line).view_of()[(eq.to_u64() + 1u64)..])
+            (k.trim().clone(), vpart.trim().clone())
+        }
+        out.insert_str_view(key, value)
+    }
+    out
+}
+
+pub fn read_env_file(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(text) => parse_env_text(text),
+        .None => Map.new(),
+    }
+}
+
+pub fn env_var(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+/// Go binary for the interim codegen plugins: a --go flag value
+/// wins (threaded in by main), then $GODASH_GO, then GODASH_GO in
+/// custom.mk, then "go" on PATH. Godash parity: the env let kept
+/// the godash name because custom.mk files share the convention.
+pub fn resolve_go_bin(root: str, flag_value: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if flag_value.len() > 0u64 {
+        return flag_value.clone()
+    }
+    let from_env = env_var("GODASH_GO").trim().clone()
+    if from_env.len() > 0u64 {
+        return from_env
+    }
+    let mk = read_env_file(join_path(root, "custom.mk"))
+    match mk.get_cloned_str("GODASH_GO") {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.len() > 0u64 {
+                t
+            } else {
+                "go"
+            }
+        }
+        .None => "go",
+    }
+}
+
+/// Absolute path of the process cwd (via `pwd` capture; Blood's Fs
+/// layer exposes no getcwd).
+pub fn abs_cwd() -> str needs { std.sys.Process, std.sys.Stdio } {
+    match run_capture("pwd", [], "") {
+        .Some(s) => s.trim().clone(),
+        .None => ".".clone(),
+    }
+}
+
+/// The app package name from package.blood (`name: "..."`), or ""
+/// when the file or field is missing.
+pub fn app_package_name(root: str) -> str needs { std.sys.Fs } {
+    match read_text_opt(join_path(root, "package.blood")) {
+        .Some(text) => {
+            for raw_line in text.lines() {
+                let line = raw_line.trim()
+                if line.starts_with("name:") {
+                    return quoted_after(line, 0i64)
+                }
+            }
+            ""
+        }
+        .None => "",
+    }
+}
+
+/// LIB_NAME from core.env, defaulting to lib<app package name>.
+pub fn lib_name(root: str) -> str needs { std.sys.Fs } {
+    let core = read_env_file(join_path(root, "core.env"))
+    match core.get_cloned_str("LIB_NAME") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                return v
+            }
+            "lib${app_package_name(root)}"
+        }
+        .None => "lib${app_package_name(root)}",
+    }
+}
+
+/// Detects how the project depends on blooder from package.blood:
+/// ("path", <path>) | ("git", <tag-or-branch>) | ("unknown", "").
+pub fn blooder_dep_kind(package_blood_text: str) -> (str, str) {
+    let git_at = byte_index_of(package_blood_text, ".Git")
+    if git_at >= 0i64 {
+        let tag_at = byte_index_of(package_blood_text, "tag:")
+        if tag_at >= 0i64 {
+            return ("git", quoted_after(package_blood_text, tag_at))
+        }
+        let branch_at = byte_index_of(package_blood_text, "branch:")
+        if branch_at >= 0i64 {
+            return ("git", quoted_after(package_blood_text, branch_at))
+        }
+        return ("git", "")
+    }
+    let path_at = byte_index_of(package_blood_text, ".Path")
+    if path_at >= 0i64 {
+        let p_at = byte_index_of(package_blood_text, "path:")
+        if p_at >= 0i64 {
+            return ("path", quoted_after(package_blood_text, p_at))
+        }
+    }
+    ("unknown", "")
+}
+
+/// Locates the blooder package source for tooling (codegen plugins,
+/// scripts, worker.js): $BLOODER_MODULE_DIR > custom.mk
+/// BLOODER_PATH > ../blooder > Blood package cache. Falls back to
+/// ../blooder (the path-dependency sibling) when nothing resolves;
+/// callers surface the resulting tool errors.
+pub fn blooder_module_dir(root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let from_env = env_var("BLOODER_MODULE_DIR").trim().clone()
+    if from_env.len() > 0u64 {
+        return from_env
+    }
+    let mk = read_env_file(join_path(root, "custom.mk"))
+    match mk.get_cloned_str("BLOODER_PATH") {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.len() > 0u64 {
+                return resolve_relative(root, t)
+            }
+        }
+        .None => {}
+    }
+    let sibling = join_path(root, "../blooder")
+    if is_file(join_path(sibling, "package.blood")) {
+        return sibling
+    }
+    // Package cache: find the fetched blooder checkout by content.
+    let cache = {
+        let explicit = env_var("BLOOD_PKG_CACHE").trim().clone()
+        if explicit.len() > 0u64 {
+            explicit
+        } else {
+            "${env_var("HOME")}/.cache/blood/v1/pkgs"
+        }
+    }
+    if is_dir(cache) {
+        let script = "find ${shell_quote(cache)} -maxdepth 4 -name package.blood 2>/dev/null | head -20"
+        match run_capture("/bin/sh", ["-c", script], "") {
+            .Some(listing) => {
+                for raw_line in listing.lines() {
+                    let candidate = raw_line.trim().clone()
+                    if candidate.len() == 0u64 {
+                        continue
+                    }
+                    match read_text_opt(candidate) {
+                        .Some(text) => {
+                            if app_package_name(parent_of(candidate)) == "blooder" {
+                                return parent_of(candidate)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    sibling
+}
+
+/// absolutize(path): absolute form of a path relative to the
+/// process cwd (subprocess cwd differs from ours during scaffold).
+pub fn absolutize(path: str) -> str needs { std.sys.Process, std.sys.Stdio } {
+    if is_absolute(path.clone()) {
+        path.clone()
+    } else {
+        join_path(abs_cwd(), path)
+    }
+}
+
+pub fn resolve_relative(root: str, path: str) -> str {
+    if is_absolute(path) {
+        path.clone()
+    } else {
+        join_path(root, path)
+    }
+}
+
+test "project: parse_env_text handles = and :=" {
+    let m = parse_env_text("A=1\n# comment\nB := two\n\nC=\nD = spaced \n")
+    assert m.get_cloned_str("A") == .Some("1")
+    assert m.get_cloned_str("B") == .Some("two")
+    assert m.get_cloned_str("C") == .Some("")
+    assert m.get_cloned_str("D") == .Some("spaced")
+}
+
+test "project: blooder_dep_kind detects path and git" {
+    let (k1, v1) = blooder_dep_kind("Dep { name: \"blooder\", source: .Path { path: \"../blooder\" } }")
+    assert k1 == "path"
+    assert v1 == "../blooder"
+    let (k2, v2) = blooder_dep_kind("source: .Git { url: \"https://example.com/blooder\", tag: \"v1.2.3\" }")
+    assert k2 == "git"
+    assert v2 == "v1.2.3"
+}

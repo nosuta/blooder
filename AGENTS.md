@@ -206,7 +206,9 @@ Windows/Linux native were unsupported in godash and stay out of scope
 | `pb/` | envelope types + marshal (hand-written, wire-compatible) |
 | `hotlayout/` | packed-layout computation shared with generators |
 | `web/` | wasm worker: delivery-driven shell + `gd_*` exports, JS host (`worker.js`, owns postMessage + SAB ring writer), `shared_ring_layout.json` |
-| `cmd/protoc-gen-blood-godash/` | Blood protoc plugin |
+| `cmd/protoc-gen-blood-godash/` | Blood protoc plugin (Go, interim distribution) |
+| `cmd/gen-blood-wiring/` | app wiring generator (Go, interim) |
+| `cmd/godash/` | the CLI in Blood (new/prepare/proto/lib/web/android/ios/macos/clean/reset/upgrade/doctor); template embedded via generated `template_data.blood` (`scripts/gen_template_data.sh`) |
 | `docs/TODO.md` | phased plan |
 
 ## Status
@@ -252,5 +254,23 @@ wasm build + node check (Init/Echo/ServerStream). Known web
 deviations: reverse calls fail after posting the Push, the 10s
 deadline cannot preempt, stream frames burst (see §6). SQLite/OPFS
 on web remains concord-blood's shim to compose (its TODO), not
-blooder's. Phases 6 (CLI rewrite) and 7 (consumers/parity) are
-next. See `docs/TODO.md`.
+blooder's.
+
+Phase 6 (CLI rewrite) is in place since 2026-12-28: `cmd/godash/`
+is a Blood CLI package (entry `godash.main`) implementing
+new/prepare/proto/lib/web/android/ios/macos/clean/reset/upgrade/
+doctor over `std.sys.Process`/`std.sys.Fs`. Template assets are
+embedded by codegen (`scripts/gen_template_data.sh` →
+`template_data.blood`; Blood 0.0.25 has no embed facility).
+`new <version>` pins the blooder dep to a tagged `.Git` package;
+resolution order `$BLOODER_MODULE_DIR` > custom.mk `BLOODER_PATH`
+> `../blooder` > Blood package cache. The Go codegen plugins are
+built on demand into `<project>/.godash/bin` (interim hybrid).
+Verified: 8 CLI unit tests, doctor all-green, scaffold end-to-end
+in a temp workspace (flags/piped prompts/version pin), proto
+idempotency, lib macos (dylib; staticlib best-effort — Blood
+0.0.25 hardcodes the MacOSX15.sdk sysroot)/ios (xcframework)/web
+builds, template smoke on the scaffolded dylib, node check on
+the scaffolded web wasm, clean. Android is arm64-only (no Blood
+android-x64 target). Phase 7 (consumers/parity, tagging) is next.
+See `docs/TODO.md`.

@@ -1,0 +1,67 @@
+// `godash doctor`: verify the external tools the blooder workflow
+// needs. Blood replaces go at the center (blood build/check/test);
+// go remains required insofar as the codegen plugins are still Go
+// binaries built on demand (interim hybrid, Phase 3/4 decision).
+namespace godash
+
+struct ToolCheck {
+    name: str,
+    args: Vec<str>,
+    hint: str,
+}
+
+fn tool_checks(go_bin: str) -> Vec<ToolCheck> {
+    [
+        ToolCheck { name: "blood".clone(), args: ["-V"], hint: "https://github.com/nosuta/blood (pinned toolchain 0.0.25)" },
+        ToolCheck { name: go_bin.clone(), args: ["version"], hint: "https://go.dev/dl/ (interim: builds the codegen plugins)" },
+        ToolCheck { name: "flutter".clone(), args: ["--version"], hint: "https://docs.flutter.dev/get-started/install" },
+        ToolCheck { name: "dart".clone(), args: ["--version"], hint: "included with Flutter" },
+        ToolCheck { name: "git".clone(), args: ["--version"], hint: "https://git-scm.com/" },
+        ToolCheck { name: "protoc".clone(), args: ["--version"], hint: "https://grpc.io/docs/protoc-installation/" },
+        ToolCheck { name: "node".clone(), args: ["--version"], hint: "https://nodejs.org/ (web smoke tooling)" },
+    ]
+}
+
+fn check_chrome() -> bool needs { std.sys.Process, std.sys.Fs } {
+    let names: Vec<str> = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+    for name in names.view_of() {
+        if tool_present(name, ["--version"]) {
+            return true
+        }
+    }
+    is_file("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+}
+
+/// Prints the per-tool report; returns true when everything is
+/// present. Display name for the Go check mirrors godash `--go`
+/// handling: the resolved binary path is what gets probed.
+pub fn doctor_all_ok(go_bin: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let all_ok = true
+    for tool in tool_checks(go_bin).view_of() {
+        if tool_present(tool.name.clone(), tool.args.clone()) {
+            out_line("  ✓ ${tool.name}")
+        } else {
+            err_line("  ✗ ${tool.name} not found — install: ${tool.hint}")
+            all_ok = false
+        }
+    }
+    if check_chrome() {
+        out_line("  ✓ chrome")
+    } else {
+        err_line("  ✗ chrome not found — install: https://www.google.com/chrome/")
+        all_ok = false
+    }
+    all_ok
+}
+
+pub fn run_doctor(go_bin: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    out_line("Checking dependencies...")
+    if doctor_all_ok(go_bin) {
+        out_line("✓ All dependencies found")
+    } else {
+        err_line("✗ Some dependencies are missing")
+    }
+    // Godash parity: doctor reports but exits 0; scaffold gates on
+    // doctor_all_ok itself.
+    0u8
+}

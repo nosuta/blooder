@@ -204,14 +204,38 @@ codegen second, CLI rewrite last, web last.
 
 ## Phase 6 — CLI rewrite (last)
 
-- [ ] Port `cmd/godash` (prepare/proto/lib/clean/reset/upgrade/doctor/
+- [x] Port `cmd/godash` (prepare/proto/lib/clean/reset/upgrade/doctor/
       scaffold) to Blood: subprocess via `std.sys.Process`, files via
       `std.sys.Fs`. Resolve template-asset embedding (godash used
       `go:embed`; find the Blood equivalent or ship assets as package
       data) — this is the main unknown.
-- [ ] `godash new` pins the CLI version; preserve resolution order
+      (`cmd/godash/` Blood package, entry `godash.main`. Template
+      embedding resolved by codegen: Blood 0.0.25 has no embed
+      facility, so `scripts/gen_template_data.sh` emits
+      `template_data.blood` string constants from `_template/_blood`
+      + `web/worker.js`; the binary is self-contained. Deviations
+      from godash's Go CLI: argv subprocesses instead of generated
+      shell scripts (sh only for find/rm/wasm-env), no spinner, no
+      go-licenses step, Android arm64-only (no Blood android-x64
+      target), macOS staticlib best-effort (Blood 0.0.25 hardcodes
+      the MacOSX15.sdk sysroot; dylib always builds). Verified:
+      8 unit tests; doctor all-green on this machine; scaffold
+      end-to-end in a temp workspace (flags + piped prompts +
+      version pin), proto idempotent, lib macos/ios/web built,
+      template smoke on the scaffolded dylib, node check on the
+      scaffolded web wasm, clean removes artifacts + generated pb.)
+- [x] `godash new` pins the CLI version; preserve resolution order
       (`$GODASH_MODULE_DIR` equivalent for Blood packages) and the
       no-checkout consumption model (pub.dev Dart + tagged Blood package).
+      (`new <version>` rewrites the template's `.Path` blooder dep
+      to `.Git { url: "https://github.com/nosuta/blooder", tag:
+      "v<version>" }` and records it in `.godash-template`;
+      without a version the path dep is kept for local dev.
+      Resolution order: $BLOODER_MODULE_DIR > custom.mk
+      BLOODER_PATH > ../blooder > Blood package cache. `upgrade`
+      pulls path checkouts (auto-provisioning clone unless
+      BLOODER_NO_PROVISION=1) or `blood pkg update` for git deps,
+      then prepare + auto-commit.)
 
 ## Phase 7 — Consumers & parity
 

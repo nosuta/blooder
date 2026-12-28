@@ -1,0 +1,140 @@
+// godash CLI (Blood port, Phase 6): the godash project driver —
+// new/prepare/proto/lib/web/android/ios/macos/clean/reset/upgrade/
+// doctor — implemented in Blood over std.sys.Process/Fs instead of
+// godash's Go binary + generated shell scripts. Exit code is the
+// u8 main return (0 ok, 1 failure, except doctor which reports
+// and exits 0 like godash).
+namespace godash
+
+fn usage_text() -> str {
+    "godash ${version_string()}\n\nUsage:\n  godash [new]                       Scaffold a new project from a template (default)\n  godash prepare                     Initialize / regenerate project artifacts\n  godash proto                       Regenerate Blood protobuf code and wiring\n  godash web [build|run]             Build or run the Web target\n  godash android [apk|appbundle]     Build an Android target\n  godash ios                         Build the iOS target\n  godash macos [build|run]           Build or run the macOS target\n  godash lib <android|ios|macos|web> Build a single native/wasm library\n  godash clean                       Remove build artifacts\n  godash reset                       Remove generated platform directories\n  godash upgrade                     Refresh the blooder dependency and regenerate\n  godash doctor                      Check required tools\n  godash help                        Show this help\n  godash --version                   Print the godash version\n\nGlobal flag (accepted anywhere before a literal \"--\"):\n  --go <path>                        Use this Go binary for codegen plugins\n                                     (same as GODASH_GO env or custom.mk)\n\nRun \"godash help <subcommand>\" for details on a specific subcommand.\n"
+}
+
+fn help_for(cmd: str) -> str {
+    match cmd {
+        "new" => "Scaffold a new project from a template\n\nInteractively prompts for app name, directory, and bundle ID (or\npass --app-name/--dir/--bundle-id), then extracts the project\ntemplate embedded in the CLI and runs the initial prepare steps.\n\nUsage:\n  godash new [version] [--app-name NAME] [--dir DIR] [--bundle-id ID]\n\n<version> pins the blooder Blood package dependency to a git tag\n(e.g. v0.1.0); without it the template's path dependency\n(../blooder) is kept. GODASH_TEMPLATE overrides the template\nsource (local path or remote Git URL).",
+        "prepare" => "Initialize / regenerate project artifacts\n\nRuns protobuf + wiring generation, lib/version/version.dart (when\npubspec.yaml exists), flutter create for any missing platform, and\ncopies the blooder web assets (worker.js) into web/. Idempotent:\nsafe to re-run. (No go-licenses step: the backend is Blood.)",
+        "proto" => "Regenerate Blood protobuf code and wiring\n\nBuilds the codegen plugins from the blooder module source\n(interim), runs protoc over proto/*.proto into pb/, then the\nwiring generator (main.blood, main_js.blood, rpc/handler.blood).\nDart protobuf stays on the godash flow.",
+        "web" => "Build or run the Web target\n\nUsage:\n  godash web build [flutter flags...]\n  godash web run   [flutter flags...]\n  godash web       # alias of \"godash web build\"\n\nEvery argument after the mode is forwarded to Flutter. The web\ntarget always uses -d web-server, so -d/--device-id is rejected\nfor run. Builds the worker wasm with blood build and copies\nworker.js beside it in web/.",
+        "android" => "Build an Android target\n\nUsage:\n  godash android apk [--split-per-abi] [--target-platform android-arm64]\n  godash android appbundle\n  godash android            # alias of \"godash android apk\"\n\nBlood targets arm64-v8a only; android-x64 is rejected with an\nexplanation. Release builds regenerate lib/version/version.dart.",
+        "ios" => "Build the iOS target\n\nBuilds the iOS Runner.app in release mode (device + simulator\nstaticlibs assembled into an xcframework). Requires Xcode and a\nconfigured signing team.",
+        "macos" => "Build or run the macOS target\n\nUsage:\n  godash macos build  # flutter build macos --debug\n  godash macos run    # flutter run -d macos\n  godash macos        # alias of \"godash macos run\"",
+        "lib" => "Build a single native/wasm library\n\nUsage:\n  godash lib android   # arm64-v8a .so\n  godash lib ios       # ios-arm64 + ios-sim-arm64 .a + xcframework\n  godash lib macos     # macos .dylib/.a + xcframework\n  godash lib web       # worker.wasm + worker.js under build/web/",
+        "clean" => "Remove build artifacts (build/, web worker, generated pb,\nversion.dart) and run flutter clean when pubspec.yaml exists.",
+        "reset" => "Same as clean, plus removes web/, android/, ios/, macos/.",
+        "upgrade" => "Refresh the blooder dependency and regenerate derived files.\n\nPath deps: git pull in the blooder checkout (auto-cloned from\nBLOODER_REPO when missing, unless BLOODER_NO_PROVISION=1).\nGit deps: blood pkg update blooder. Then prepare runs and the\nresult is committed when the project is a git repository.",
+        "doctor" => "Check required tools: blood, go (codegen plugins, interim),\nflutter, dart, git, protoc, node, chrome. Reports missing tools\nwith install hints; exits 0 either way (scaffold gates on it).",
+        _ => "",
+    }
+}
+
+fn print_help(args: Vec<str>) needs { std.sys.Stdio } {
+    if args.len() > 0u64 {
+        let body = help_for(args[0].clone())
+        if body.len() > 0u64 {
+            out_line("godash ${args[0]} - ${body}")
+            return
+        }
+        err_line("godash: no help for \"${args[0]}\"")
+    }
+    out_text(usage_text())
+}
+
+/// Consumes godash's global --go flag (before a literal "--") and
+/// returns the remaining args plus the flag value ("" = unset).
+pub fn extract_go_flag(args: Vec<str>) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let go_bin = "".clone()
+    let past_dashdash = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if !past_dashdash && arg == "--go" {
+            if i + 1u64 < args.len() {
+                go_bin = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            past_dashdash = true
+        }
+        out.push(arg)
+        i += 1u64
+    }
+    (out, go_bin)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let (args, go_flag) = extract_go_flag(raw_args)
+        let ctx = Ctx { root: "".clone(), go_bin: resolve_go_bin("".clone(), go_flag) }
+        if args.len() == 0u64 {
+            return run_scaffold(ctx, args.clone())
+        }
+        match args[0].clone() {
+            "new" => run_scaffold(ctx, tail_of(args)),
+            "prepare" => run_prepare(ctx),
+            "proto" => {
+                if run_proto(ctx) { 0u8 } else { 1u8 }
+            }
+            "web" => run_web(ctx, tail_of(args)),
+            "android" => run_android(ctx, tail_of(args)),
+            "ios" => run_ios(ctx),
+            "macos" => run_macos(ctx, tail_of(args)),
+            "lib" => run_lib(ctx, tail_of(args)),
+            "clean" => run_clean(ctx),
+            "reset" => run_reset(ctx),
+            "upgrade" => run_upgrade(ctx),
+            "doctor" => run_doctor(ctx.go_bin.clone()),
+            "--version" => {
+                out_line(version_string())
+                0u8
+            }
+            "-v" => {
+                out_line(version_string())
+                0u8
+            }
+            "version" => {
+                out_line(version_string())
+                0u8
+            }
+            "help" => {
+                print_help(tail_of(args))
+                0u8
+            }
+            "-h" => {
+                print_help(tail_of(args))
+                0u8
+            }
+            "--help" => {
+                print_help(tail_of(args))
+                0u8
+            }
+            _ => {
+                err_line("godash: unknown command \"${args[0]}\"")
+                out_text("\n")
+                out_text(usage_text())
+                1u8
+            }
+        }
+    }
+}
+
+fn tail_of(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1u64..args.len() {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+test "main: extract_go_flag stops at --" {
+    let (rest, go_bin) = extract_go_flag(["web".clone(), "--go".clone(), "/opt/go".clone(), "run".clone(), "--".clone(), "--go".clone(), "x".clone()])
+    assert go_bin == "/opt/go"
+    assert rest.len() == 5u64
+    assert rest[4] == "x"
+}

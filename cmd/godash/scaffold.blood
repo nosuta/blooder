@@ -1,0 +1,496 @@
+// `godash new` (also the no-args default): scaffold a new project
+// from the embedded _template/_blood template (or $GODASH_TEMPLATE:
+// a local path or a Git URL), parameterize the app identity, wire
+// the blooder dependency (path dep by default; `new <version>`
+// pins it to a tagged .Git dep), initialize git tracking, and run
+// prepare. Backend-only by design (Phase 4 hybrid): a Flutter app
+// shell (pubspec.yaml, lib/main.dart) is created by `flutter create`
+// at prepare time when absent accounts for it — see prepare.blood.
+namespace godash
+
+pub struct ScaffoldCfg {
+    pub dir: str = "",
+    pub app_name: str = "",
+    pub pkg: str = "",
+    pub bundle_id: str = "",
+    pub version: str = "latest",
+}
+
+pub fn to_slug(s: str) -> str {
+    let bytes = str_bytes(s)
+    let out: Vec<u8> = []
+    for b in bytes.view_of() {
+        let c = b
+        if c >= 65u8 && c <= 90u8 {
+            c += 32u8
+        }
+        if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn package_name_of(app_name: str) -> str {
+    let slug = to_slug(app_name)
+    if slug.len() == 0u64 {
+        return "app"
+    }
+    let first = str_bytes(slug)[0]
+    if first >= 48u8 && first <= 57u8 {
+        slug = "app${slug}"
+    }
+    slug
+}
+
+pub fn bundle_id_valid(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() < 3u64 {
+        return false
+    }
+    for part in parts.view_of() {
+        if part.len() == 0u64 {
+            return false
+        }
+        let bytes = str_bytes(part)
+        let first = bytes[0]
+        if first < 97u8 || first > 122u8 {
+            return false
+        }
+        for i in 1u64..bytes.len() {
+            let c = bytes[i]
+            let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn ask_line(mut reader: std.io.StdinLineReader, label: str, default_value: str) -> str needs { std.sys.Stdio } {
+    out_text("${label} [${default_value}]: ")
+    let line = reader.next_line() catch {
+        _ => return default_value.clone(),
+    }
+    match line {
+        .Some(s) => {
+            let t = s.trim().clone()
+            if t.len() == 0u64 {
+                default_value.clone()
+            } else {
+                t
+            }
+        }
+        .None => default_value.clone(),
+    }
+}
+
+fn prompt_bundle_id(mut reader: std.io.StdinLineReader, app_name: str) -> str needs { std.sys.Stdio } {
+    let default_value = "com.example.${to_slug(app_name)}"
+    let tries = 0u64
+    loop {
+        let value = ask_line(mut reader, "Bundle ID (e.g. com.example.myapp)", default_value.clone())
+        if bundle_id_valid(value.clone()) {
+            return value
+        }
+        err_line("  Must be lowercase reverse-domain format, e.g. com.example.myapp")
+        tries += 1u64
+        if tries >= 10u64 {
+            return default_value
+        }
+    }
+}
+
+fn template_source() -> str needs { std.sys.Env } {
+    let from_env = env_var("GODASH_TEMPLATE").trim().clone()
+    if from_env.len() > 0u64 {
+        from_env
+    } else {
+        "embedded"
+    }
+}
+
+fn is_local_template_src(src: str) -> bool {
+    if src.contains("://") {
+        return false
+    }
+    is_absolute(src) || src.contains("/") || src == "." || src == ".."
+}
+
+/// Replaces the template placeholder token in every text file
+/// under dir (used for local/git templates where the embedded
+/// write-time parameterization does not apply).
+fn parameterize_tree(dir: str, pkg: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match run_capture("/bin/sh", ["-c", "find ${shell_quote(dir)} -type f 2>/dev/null"], "") {
+        .Some(listing) => {
+            for raw_line in listing.lines() {
+                let path = raw_line.trim().clone()
+                if path.len() == 0u64 {
+                    continue
+                }
+                match read_text_opt(path.clone()) {
+                    .Some(text) => {
+                        if text.contains("godashapp") {
+                            let _ = write_text_file(path, text.replace("godashapp", pkg))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+fn extract_embedded(dir: str, pkg: str) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < template_file_count() {
+        let rel = template_file_path(i)
+        let content = template_file_content(i).replace("godashapp", pkg)
+        if !write_text_file(join_path(dir, rel), content) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn extract_template(cfg: ScaffoldCfg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if path_exists(cfg.dir.clone()) {
+        err_line("godash new: directory \"${cfg.dir}\" already exists")
+        return false
+    }
+    let src = template_source()
+    if src == "embedded" {
+        if !extract_embedded(cfg.dir.clone(), cfg.pkg.clone()) {
+            err_line("godash new: failed to extract the built-in template")
+            return false
+        }
+        return true
+    }
+    if is_local_template_src(src.clone()) {
+        if !is_dir(src.clone()) {
+            err_line("godash new: template path \"${src}\" does not exist or is not a directory")
+            return false
+        }
+        mkdir_p(cfg.dir.clone())
+        if !run_task("Copy local template", "/bin/sh", ["-c", "cp -R ${shell_quote(src)}/. ${shell_quote(cfg.dir)}/"], "") {
+            return false
+        }
+        return parameterize_tree(cfg.dir.clone(), cfg.pkg.clone())
+    }
+    let args: Vec<str> = ["clone".clone(), "--depth=1".clone()]
+    if cfg.version.len() > 0u64 && cfg.version != "latest" {
+        args.push("--branch".clone())
+        args.push(cfg.version.clone())
+    }
+    args.push(src.clone())
+    args.push(cfg.dir.clone())
+    if !run_task("Clone template", "git", args, "") {
+        return false
+    }
+    let _ = git_ok(cfg.dir.clone(), ["remote".clone(), "rename".clone(), "origin".clone(), "upstream".clone()])
+    parameterize_tree(cfg.dir.clone(), cfg.pkg.clone())
+}
+
+/// Rewrites the template's .Path blooder dep to a tagged .Git dep
+/// when a version was requested (`godash new v1.2.3`).
+fn pin_blooder_dep(dir: str, version: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if version.len() == 0u64 || version == "latest" {
+        return true
+    }
+    let tag = if version.starts_with("v") { version.clone() } else { "v${version}" }
+    let path = join_path(dir, "package.blood")
+    match read_text_opt(path.clone()) {
+        .Some(text) => {
+            let needle = ".Path { path: \"../blooder\" }"
+            if !text.contains(needle) {
+                err_line("godash new: warning: could not find the template blooder dep to pin")
+                return true
+            }
+            let replaced = text.replace(needle, ".Git { url: \"https://github.com/nosuta/blooder\", tag: \"${tag}\" }")
+            write_text_file(path, replaced)
+        }
+        .None => false,
+    }
+}
+
+fn write_core_env(dir: str, pkg: str) -> bool needs { std.sys.Fs } {
+    write_text_file(join_path(dir, "core.env"), "LIB_NAME=lib${pkg}\n")
+}
+
+fn write_custom_mk(dir: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // custom.mk values are project-root-relative: strip the dir
+    // prefix blooder_module_dir joined onto the sibling path.
+    let resolved = blooder_module_dir(dir.clone())
+    let module_dir = if resolved.starts_with("${dir}/") {
+        // Sibling form "demoapp/../blooder" -> project-relative "../blooder".
+        std.text.from_utf8_lossy(str_bytes(resolved.clone()).view_of()[(dir.len() + 1u64)..])
+    } else {
+        resolved
+    }
+    let ndk = {
+        let from_env = env_var("ANDROID_NDK_HOME").trim().clone()
+        if from_env.len() > 0u64 {
+            from_env
+        } else {
+            env_var("NDK_PATH").trim().clone()
+        }
+    }
+    let content = "# Generated by godash new; safe to edit.\nBLOODER_PATH=${module_dir}\nNDK_PATH=${ndk}\n"
+    write_text_file(join_path(dir, "custom.mk"), content)
+}
+
+fn git_commit(dir: str, message: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if git_ok(dir.clone(), ["commit".clone(), "-m".clone(), message.clone()]) {
+        return true
+    }
+    git_ok(dir.clone(), ["-c".clone(), "user.name=godash".clone(), "-c".clone(), "user.email=godash@nosuta.local".clone(), "commit".clone(), "-m".clone(), message.clone()])
+}
+
+fn scaffold_cleanup(dir: str, code: u8) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    err_line("Cleaning up ./${dir} ...")
+    let _ = rm_rf(dir.clone())
+    code
+}
+
+fn setup_tracking(dir: str, version: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !is_dir(join_path(dir, ".git")) {
+        if !git_ok(dir.clone(), ["init".clone(), "-b".clone(), "main".clone()]) {
+            err_line("godash new: git init failed")
+            return false
+        }
+    }
+    let recorded = if version.len() > 0u64 && version != "latest" {
+        version.clone()
+    } else {
+        let module_dir = absolutize(blooder_module_dir(dir.clone()))
+        let sha = git_out(module_dir.clone(), ["rev-parse".clone(), "HEAD".clone()])
+        if sha.len() >= 8u64 {
+            "${module_dir}@${std.text.from_utf8_lossy(str_bytes(sha).view_of()[0u64..8u64])}"
+        } else {
+            module_dir
+        }
+    }
+    if !write_text_file(join_path(dir, ".godash-template"), "version=${recorded}\n") {
+        return false
+    }
+    let _ = git_ok(dir.clone(), ["add".clone(), "-A".clone()])
+    if !git_commit(dir.clone(), "Initialize blooder project (blooder ${recorded})") {
+        err_line("godash new: initial commit failed")
+        return false
+    }
+    true
+}
+
+fn replace_in_file_opt(path: str, old: str, new_value: str) -> bool needs { std.sys.Fs } {
+    match read_text_opt(path.clone()) {
+        .Some(text) => write_text_file(path, text.replace(old, new_value)),
+        .None => true,
+    }
+}
+
+/// Applies bundle ID / display name to generated Flutter platform
+/// files when a flutter create has produced them (no-op otherwise,
+/// e.g. backend-only scaffolds).
+fn apply_config(cfg: ScaffoldCfg) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dir = cfg.dir.clone()
+    let pkg = cfg.pkg.clone()
+    let bundle = cfg.bundle_id.clone()
+    let gradle = join_path(dir, "android/app/build.gradle.kts")
+    let _ = replace_in_file_opt(gradle.clone(), "com.example.${pkg}", bundle.clone())
+    let _ = replace_in_file_opt(
+        join_path(dir, "android/app/src/main/AndroidManifest.xml"),
+        "android:label=\"${pkg}\"",
+        "android:label=\"${cfg.app_name}\""
+    )
+    let _ = replace_in_file_opt(
+        join_path(dir, "ios/Runner.xcodeproj/project.pbxproj"),
+        "com.example.${pkg}",
+        bundle.clone()
+    )
+    let _ = replace_in_file_opt(
+        join_path(dir, "ios/Runner/Info.plist"),
+        "<string>${first_upper(pkg)}</string>",
+        "<string>${cfg.app_name}</string>"
+    )
+    let macos_cfg = join_path(dir, "macos/Runner/Configs/AppInfo.xcconfig")
+    let _ = replace_in_file_opt(macos_cfg.clone(), "PRODUCT_NAME = ${pkg}", "PRODUCT_NAME = ${cfg.app_name}")
+    let _ = replace_in_file_opt(macos_cfg, "com.example.${pkg}", bundle.clone())
+    // Android Kotlin package move (best-effort; only when present).
+    let old_pkg_path = "com/example/${pkg}"
+    let new_pkg_path = bundle.replace(".", "/")
+    if bundle != "com.example.${pkg}" {
+        let script = "for base in android/app/src/main/kotlin android/app/src/test/kotlin android/app/src/androidTest/kotlin; do if [ -d \"$$base/${old_pkg_path}\" ]; then grep -rl ${shell_quote("com.example.${pkg}")} \"$$base\" 2>/dev/null | while IFS= read -r f; do sed -i '' \"s/com\\.example\\.${pkg}/${bundle}/g\" \"$$f\"; done; mkdir -p \"$$base/${parent_of(new_pkg_path)}\" && mv \"$$base/${old_pkg_path}\" \"$$base/${new_pkg_path}\"; fi; done"
+        let _ = run_quiet("/bin/sh", ["-c", script], dir.clone())
+    }
+    true
+}
+
+pub fn first_upper(s: str) -> str {
+    if s.len() == 0u64 {
+        return s.clone()
+    }
+    let bytes = str_bytes(s)
+    let out: Vec<u8> = []
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if i == 0u64 && c >= 97u8 && c <= 122u8 {
+            c -= 32u8
+        }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn check_remote_template_tag(cfg: ScaffoldCfg) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if cfg.version.len() == 0u64 || cfg.version == "latest" {
+        return true
+    }
+    let src = template_source()
+    if src == "embedded" || is_local_template_src(src.clone()) {
+        return true
+    }
+    match run_capture("git", ["ls-remote".clone(), "--tags".clone(), src.clone(), "refs/tags/${cfg.version}"], "") {
+        .Some(out) => {
+            if out.contains("refs/tags/${cfg.version}") {
+                true
+            } else {
+                err_line("godash new: version \"${cfg.version}\" not found in ${src}")
+                false
+            }
+        }
+        .None => {
+            err_line("godash new: failed to reach remote ${src}")
+            false
+        }
+    }
+}
+
+pub fn run_scaffold(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    out_line("godash ${version_string()}")
+    out_line("Checking dependencies...")
+    if !doctor_all_ok(ctx.go_bin.clone()) {
+        return 1u8
+    }
+    out_line("✓ All dependencies found")
+
+    // Flag / positional parsing.
+    let cfg = ScaffoldCfg { dir: "".clone(), app_name: "".clone(), pkg: "".clone(), bundle_id: "".clone(), version: "latest".clone() }
+    let i: u64 = 0u64
+    let positional_taken = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--app-name" || arg == "--dir" || arg == "--bundle-id" || arg == "--version" {
+            if i + 1u64 >= args.len() {
+                err_line("godash new: ${arg} needs a value")
+                return 1u8
+            }
+            let value = args[i + 1u64].clone()
+            if arg == "--app-name" {
+                cfg.app_name = value
+            } else if arg == "--dir" {
+                cfg.dir = value
+            } else if arg == "--bundle-id" {
+                cfg.bundle_id = value
+            } else {
+                cfg.version = value
+            }
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--app-name=") {
+            cfg.app_name = arg.split("=")[1].clone()
+        } else if arg.starts_with("--dir=") {
+            cfg.dir = arg.split("=")[1].clone()
+        } else if arg.starts_with("--bundle-id=") {
+            cfg.bundle_id = arg.split("=")[1].clone()
+        } else if arg.starts_with("--version=") {
+            cfg.version = arg.split("=")[1].clone()
+        } else if arg.starts_with("-") {
+            err_line("godash new: unknown flag \"${arg}\" (try --app-name/--dir/--bundle-id/--version)")
+            return 1u8
+        } else if !positional_taken {
+            cfg.version = arg.clone()
+            positional_taken = true
+        } else {
+            err_line("godash new: unexpected argument \"${arg}\"")
+            return 1u8
+        }
+        i += 1u64
+    }
+
+    if !check_remote_template_tag(cfg.clone()) {
+        return 1u8
+    }
+    out_line("Using version ${cfg.version}")
+
+    // Prompts for anything not supplied by flag.
+    if cfg.app_name.len() == 0u64 || cfg.dir.len() == 0u64 || cfg.bundle_id.len() == 0u64 {
+        let reader = std.io.StdinLineReader.new(std.io.Options.default())
+        if cfg.app_name.len() == 0u64 {
+            cfg.app_name = ask_line(mut reader, "App name", "My App")
+        }
+        if cfg.dir.len() == 0u64 {
+            cfg.dir = ask_line(mut reader, "Directory name", to_slug(cfg.app_name.clone()))
+        }
+        if cfg.bundle_id.len() == 0u64 {
+            cfg.bundle_id = prompt_bundle_id(mut reader, cfg.app_name.clone())
+        }
+    }
+    cfg.pkg = package_name_of(cfg.app_name.clone())
+    if cfg.bundle_id.len() > 0u64 && !bundle_id_valid(cfg.bundle_id.clone()) {
+        err_line("godash new: bundle ID \"${cfg.bundle_id}\" must be lowercase reverse-domain, e.g. com.example.myapp")
+        return 1u8
+    }
+
+    if !extract_template(cfg.clone()) {
+        return 1u8
+    }
+    if !pin_blooder_dep(cfg.dir.clone(), cfg.version.clone()) {
+        return scaffold_cleanup(cfg.dir.clone(), 1u8)
+    }
+    if !write_core_env(cfg.dir.clone(), cfg.pkg.clone()) {
+        return scaffold_cleanup(cfg.dir.clone(), 1u8)
+    }
+    if !write_custom_mk(cfg.dir.clone()) {
+        return scaffold_cleanup(cfg.dir.clone(), 1u8)
+    }
+    if !setup_tracking(cfg.dir.clone(), cfg.version.clone()) {
+        return scaffold_cleanup(cfg.dir.clone(), 1u8)
+    }
+    let project_ctx = Ctx { root: cfg.dir.clone(), go_bin: ctx.go_bin.clone() }
+    if run_prepare(project_ctx.clone()) != 0u8 {
+        return scaffold_cleanup(cfg.dir.clone(), 1u8)
+    }
+    let _ = apply_config(cfg.clone())
+    let _ = git_ok(cfg.dir.clone(), ["add".clone(), "-A".clone()])
+    let _ = git_commit(cfg.dir.clone(), "Apply project configuration for \"${cfg.app_name}\"")
+    let _ = ensure_web_assets(cfg.dir.clone())
+    let _ = git_ok(cfg.dir.clone(), ["add".clone(), "-A".clone()])
+    let _ = git_commit(cfg.dir.clone(), "Extract blooder web platform assets")
+
+    out_line("✓ Project created at ./${cfg.dir}")
+    out_line("  cd ${cfg.dir}")
+    out_line("  godash doctor                      # verify required tools")
+    out_line("  godash web run                     # run in browser")
+    out_line("  godash web build                   # build for web release")
+    out_line("  godash android apk                 # build Android APK")
+    out_line("  godash ios                         # build iOS")
+    out_line("  godash macos run                   # run on macOS (requires Xcode)")
+    out_line("  godash upgrade                     # pull in new blooder changes")
+    0u8
+}
+
+test "scaffold: slug/package/bundle validation" {
+    assert to_slug("My App") == "myapp"
+    assert to_slug("Hello, World! 42") == "helloworld42"
+    assert package_name_of("123 App") == "app123app"
+    assert package_name_of("My App") == "myapp"
+    assert bundle_id_valid("com.example.myapp")
+    assert !bundle_id_valid("com.example")
+    assert !bundle_id_valid("Com.example.myapp")
+    assert !bundle_id_valid("com.example.my-app")
+}

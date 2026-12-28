@@ -1,0 +1,171 @@
+// `godash prepare`: regenerate project artifacts — Blood protobuf
+// + wiring, lib/version/version.dart, missing Flutter platform
+// directories (full-app projects only), and the godash-owned web
+// assets (worker.js). Idempotent, like godash's prepare.
+//
+// Deviations from godash prepare, by design for blooder:
+//   - no `dart pub global activate protoc_plugin` / Go module
+//     bootstrap: Dart protobuf stays on the godash flow and the
+//     Blood backend has no Go module of its own.
+//   - no go-licenses step: there are no Go dependencies to license
+//     (the backend is Blood).
+namespace godash
+
+/// lib/version/version.dart content (port of scripts/gen_version.sh
+/// with identical Dart output shape).
+pub fn version_dart_content(app_version: str, unix_seconds: u64) -> str {
+    "class GoBuildVersion {\n  static const String version = '${unix_seconds}';\n}\n\nclass AppVersion {\n  static const String version = '${app_version}';\n}\n"
+}
+
+/// AppVersion resolution: git describe --tags in the project,
+/// else the top-level pubspec version (walking up), else "latest".
+/// Normalization mirrors gen_version.sh: strip leading v and any
+/// +build suffix, require a leading digit, re-add the v prefix.
+pub fn resolve_app_version(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match run_capture("git", ["-C", root.clone(), "describe", "--tags"], "") {
+        .Some(out) => {
+            let tag = out.trim().clone()
+            if tag.len() > 0u64 {
+                return tag
+            }
+        }
+        .None => {}
+    }
+    let dir = abs_cwd()
+    if root.len() > 0u64 && root != "." {
+        match run_capture("pwd", [], root.clone()) {
+            .Some(abs) => dir = abs.trim().clone(),
+            .None => {}
+        }
+    }
+    loop {
+        let pubspec = join_path(dir, "pubspec.yaml")
+        if is_file(pubspec) {
+            match read_text_opt(pubspec) {
+                .Some(text) => {
+                    for raw_line in text.lines() {
+                        let line = raw_line.trim().clone()
+                        if line.starts_with("version:") {
+                            let raw = line.split(":")[1].trim().clone()
+                            let raw = raw.replace("\"", "").replace("'", "")
+                            let raw = strip_build_suffix(raw)
+                            let raw = if raw.starts_with("v") { strip_leading_v(raw) } else { raw }
+                            if raw.len() > 0u64 {
+                                let first = str_bytes(raw)[0]
+                                if first >= 48u8 && first <= 57u8 {
+                                    return "v${raw}"
+                                }
+                            }
+                            return "latest"
+                        }
+                    }
+                }
+                .None => {}
+            }
+            return "latest"
+        }
+        let parent = parent_of(dir)
+        if parent.len() == 0u64 || parent == dir {
+            return "latest"
+        }
+        dir = parent
+    }
+}
+
+fn strip_build_suffix(s: str) -> str {
+    let plus = byte_index_of(s, "+")
+    if plus < 0i64 {
+        return s.clone()
+    }
+    std.text.from_utf8_lossy(str_bytes(s).view_of()[0u64..plus.to_u64()])
+}
+
+fn strip_leading_v(s: str) -> str {
+    // Caller guarantees s starts with "v".
+    std.text.from_utf8_lossy(str_bytes(s).view_of()[1u64..])
+}
+
+pub fn write_version_dart(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let secs = std.perf.now_ns() / 1000000000u64
+    let content = version_dart_content(resolve_app_version(root), secs)
+    write_text_file(join_path(root, "lib/version/version.dart"), content)
+}
+
+/// Copies the embedded worker.js into web/, preserving a
+/// customised host file the way godash does (current template lands
+/// beside it as worker.js.godash with a note).
+pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let web_dir = join_path(root, "web")
+    if !is_dir(web_dir) {
+        return true
+    }
+    let target = join_path(web_dir, "worker.js")
+    let embedded = worker_js()
+    match read_text_opt(target) {
+        .Some(existing) => {
+            if existing == embedded {
+                return true
+            }
+            if !write_text_file("${target}.godash", embedded) {
+                return false
+            }
+            err_line("  note: web/worker.js is customised; the current blooder template is in web/worker.js.godash")
+            true
+        }
+        .None => write_text_file(target, embedded),
+    }
+}
+
+/// `flutter create` for any missing platform directory (no-op for
+/// backend-only projects without pubspec.yaml, and when flutter is
+/// not installed — doctor reports that separately).
+pub fn flutter_create_missing(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !is_file(join_path(ctx.root, "pubspec.yaml")) {
+        return true
+    }
+    let platforms: Vec<str> = ["web", "android", "ios", "macos"]
+    let missing: Vec<str> = []
+    for p in platforms.view_of() {
+        if !is_dir(join_path(ctx.root, p)) {
+            missing.push(p.clone())
+        }
+    }
+    if missing.len() == 0u64 {
+        return true
+    }
+    if !tool_present("flutter", ["--version"]) {
+        err_line("godash prepare: flutter not found; platform directories not created (run `godash doctor`)")
+        return true
+    }
+    let csv = missing[0].clone()
+    for i in 1u64..missing.len() {
+        csv = "${csv},${missing[i]}"
+    }
+    run_task("flutter create (${csv})", "flutter", ["create", ".", "--platforms=${csv}"], ctx.root.clone())
+}
+
+pub fn run_prepare(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !run_proto(ctx) {
+        return 1u8
+    }
+    if is_file(join_path(ctx.root, "pubspec.yaml")) {
+        if !write_version_dart(ctx.root) {
+            err_line("godash prepare: failed to write lib/version/version.dart")
+            return 1u8
+        }
+        out_line("✓ lib/version/version.dart")
+    }
+    if !flutter_create_missing(ctx) {
+        return 1u8
+    }
+    if !ensure_web_assets(ctx.root) {
+        err_line("godash prepare: failed to write web assets")
+        return 1u8
+    }
+    out_line("✓ Project prepared")
+    0u8
+}
+
+test "prepare: version_dart_content shape" {
+    assert version_dart_content("v1.2.3", 42u64) == "class GoBuildVersion {\n  static const String version = '42';\n}\n\nclass AppVersion {\n  static const String version = 'v1.2.3';\n}\n"
+}
