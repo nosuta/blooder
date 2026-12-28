@@ -290,6 +290,38 @@ codegen second, CLI rewrite last, web last.
       AllHistory/ThreadReplies/RawEvent 501 pending concord.client reads).
       Slice 11: ChannelServer (CRUD/categories/security subset).
       Slice 12: AdminServer (all 18 RPCs via AdminEngine).
+      Slice 13: CommunityServer (all 10 RPCs via
+      CommunityEngine: rail fold with read-marker unread,
+      create/genesis, join-link, leave/move, members,
+      media get/upload/set-media; inline Community List
+      republish and 3s Leave/Move budgets instead of Go's
+      background publish and 20s/10s ctx budgets).
+      Slice 14: JoinServer (all 9 RPCs via JoinEngine:
+      public cards, join requests, inbox list/decide/resend,
+      one-shot Watch snapshot; Inbox JoinInvite now real via
+      InboxEngine).
+      Slice 15: VoiceServer (all 11 RPCs via VoiceEngine:
+      directives/can-moderate, room/sender-key derivation,
+      rendezvous, broker grant, participants; one-shot
+      JoinCall announce + Presence snapshot burst instead
+      of Go's heartbeat goroutine and bus subscription).
+      Slice 16: EventServer (Subscribe via EventEngine bus
+      poll with Go's filter/batch semantics; last stub layer
+      deleted. Blooder gained a `Ctx.is_web` accessor so web
+      stream handlers can burst-and-return instead of
+      looping on the single delivery thread.)
+      Slice 17: App read markers + thread subscriptions
+      real (Initialize returns them, forward-only advances
+      persist immediately instead of Go's debounce; Channel
+      List marks the community read like Go).
+      Slice 18: Account Delete/Logout real (shared
+      remove_account: delete retires memberships best-effort
+      via concord.client forget_account under Go's 8s budget,
+      both drop sealed secret + index and fix the active
+      account; logout keeps community data for re-import).
+      Remaining honest 501s: LoginNip07/LoginBunker, App dev
+      signer, Channel writers ledger, Message
+      AllHistory/ThreadReplies/RawEvent, Sync Run/Stop.
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions

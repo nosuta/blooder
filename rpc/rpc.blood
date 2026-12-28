@@ -142,6 +142,15 @@ pub struct Ctx {
     web: bool = false,
 }
 
+/// Whether this call runs in the web worker (blooder.web):
+/// delivery-driven dispatch runs handlers synchronously to
+/// completion, so long-lived stream handlers must burst
+/// their current frames and return instead of looping for
+/// the next event (they would deadlock the single thread).
+pub fn Ctx.is_web(ctx: Ctx) -> bool {
+    ctx.web
+}
+
 /// Error returned by generated unary handlers (Phase 3 dispatchers
 /// translate it to an envelope Error, mirroring blooder's 500 path).
 pub struct RpcError {
