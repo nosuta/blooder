@@ -41,12 +41,12 @@ type hotInfo struct {
 }
 
 type project struct {
-	root            string
-	appName         string
-	services        []serviceInfo
-	streamingPaths  []string
-	hot             []hotInfo
-	packageBlood    string // raw package.blood content
+	root           string
+	appName        string
+	services       []serviceInfo
+	streamingPaths []string
+	hot            []hotInfo
+	packageBlood   string // raw package.blood content
 }
 
 func main() {
@@ -69,9 +69,9 @@ func run(root string) error {
 		return err
 	}
 	files := map[string]string{
-		"main.blood":          proj.renderMain(),
-		"main_js.blood":       proj.renderMainJs(),
-		"rpc/handler.blood":   proj.renderHandler(),
+		"main.blood":        proj.renderMain(),
+		"main_js.blood":     proj.renderMainJs(),
+		"rpc/handler.blood": proj.renderHandler(),
 	}
 	// Entry point default: only when missing (user-owned thereafter).
 	entryPath := filepath.Join(root, "rpc", "entrypoint.blood")
@@ -284,6 +284,11 @@ pub fn free_bytes_container(payload: Option<std.ffi.Ptr<blooder.BytesContainer>>
 		"blooder.dart_api.Shim",
 		"std.tasks.PoolTasks",
 		"std.sys.Host",
+	)
+	if p.hasNostrDep() {
+		provides = append(provides, "nostr.Shim")
+	}
+	provides = append(provides,
 		fmt.Sprintf("%s.rpc.AppHandlerLive", p.appName),
 		fmt.Sprintf("%s.rpc.EntryPointLive", p.appName),
 	)
@@ -315,6 +320,14 @@ pub fn run_core() {
 	return b.String()
 }
 
+// hasNostrDep reports whether the app depends on nostr-blood
+// (package `nostr`): such apps need the extern Shim service in
+// the entry provides (their handlers call secp256k1-backed APIs
+// that declare `needs { nostr.Shim }`).
+func (p *project) hasNostrDep() bool {
+	return strings.Contains(p.packageBlood, `name: "nostr"`)
+}
+
 // serverLayers returns the deduplicated user handler layer names
 // (<app>.rpc.<Service>Server) in service order.
 func (p *project) serverLayers() []string {
@@ -341,6 +354,14 @@ func (p *project) renderMainJs() string {
 	provides := []string{
 		"blooder.web.WebTransport",
 		"blooder.web.JsHost",
+	}
+	if p.hasNostrDep() {
+		// nostr-backed apps declare Random needs (secret-key
+		// generation/sealing); native RunCore gets it from
+		// std.sys.Host, the web entry names the Live layer.
+		provides = append(provides, "nostr.Shim", "std.sys.Random.Live")
+	}
+	provides = append(provides,
 		"std.tasks.PoolTasks",
 		// Fail-closed filesystem + live clock for app entrypoints
 		// that declare Fs/Clock needs (e.g. a store open): on web
@@ -350,7 +371,7 @@ func (p *project) renderMainJs() string {
 		"std.sys.Clock.Live",
 		fmt.Sprintf("%s.rpc.AppHandlerLive", p.appName),
 		fmt.Sprintf("%s.rpc.EntryPointLive", p.appName),
-	}
+	)
 	provides = append(provides, p.serverLayers()...)
 	provideList := strings.Join(provides, ", ")
 	var quoted []string

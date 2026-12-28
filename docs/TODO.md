@@ -270,7 +270,11 @@ codegen second, CLI rewrite last, web last.
       over the real `concord.client.Client` (layer-state
       `Mutex<EngineState>`; store re-opened per call for now) and
       DmServer's read side is ported (Send still 501 pending
-      pool/signer wiring). Remaining Step 3: per-service handler
+      pool/signer wiring). Slice 2: account restore (Go-compatible
+      AEAD-sealed keyring; empty account resolves to active) and
+      AccountServer's local half against AccountEngine; the
+      wiring generator now adds `nostr.Shim` provides for
+      nostr-dependent apps. Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
       (OPFS store, NIP-07 reverse). Note the generator registers
