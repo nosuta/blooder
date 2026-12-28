@@ -286,6 +286,8 @@ codegen second, CLI rewrite last, web last.
       Slice 7: ReferenceServer (invite/nevent/naddr cards).
       Slice 8: InviteServer (all 8 RPCs via InviteEngine).
       Slice 9: DiscoverServer (stream + publish/unlist).
+      Slice 10: MessageServer (send/history/reactions real;
+      AllHistory/ThreadReplies/RawEvent 501 pending concord.client reads).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
