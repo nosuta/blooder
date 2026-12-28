@@ -289,6 +289,7 @@ codegen second, CLI rewrite last, web last.
       Slice 10: MessageServer (send/history/reactions real;
       AllHistory/ThreadReplies/RawEvent 501 pending concord.client reads).
       Slice 11: ChannelServer (CRUD/categories/security subset).
+      Slice 12: AdminServer (all 18 RPCs via AdminEngine).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
