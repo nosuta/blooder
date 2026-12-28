@@ -265,9 +265,14 @@ codegen second, CLI rewrite last, web last.
       501 stub layers for the 15 unported services in
       `rpc/stubs.blood`; native smoke (incl. Account/Invite 501 +
       Discover stream Done), web node check, `flutter analyze`
-      and blooder `scripts/parity.sh` core all pass. Remaining
-      Step 3: per-service handler ports against `concord.client`,
-      the full entrypoint port, and the still-open web decisions
+      and blooder `scripts/parity.sh` core all pass. Step 3
+      slice 1 also landed: `EntryPointLive` implements `DmEngine`
+      over the real `concord.client.Client` (layer-state
+      `Mutex<EngineState>`; store re-opened per call for now) and
+      DmServer's read side is ported (Send still 501 pending
+      pool/signer wiring). Remaining Step 3: per-service handler
+      ports against `concord.client`, account restore + the full
+      entrypoint port, and the still-open web decisions
       (OPFS store, NIP-07 reverse). Note the generator registers
       all 4 streaming paths (incl. Discover, which Go did not).)
 - [ ] Parity gates vs blooder: wire vectors, ring-layout JSON checks
