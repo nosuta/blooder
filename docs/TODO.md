@@ -281,7 +281,9 @@ codegen second, CLI rewrite last, web last.
       settings persistence (Go JSON shape, client config built
       from settings at open) and AppServer's settings/last-view
       half. Slice 5: session resolution (restore+fold) and
-      PinsServer for real. Remaining Step 3: per-service handler
+      PinsServer for real. Slice 6: Sync (differential pass,
+      status) and Inbox (invites/mentions/system-read) for real.
+      Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
       (OPFS store, NIP-07 reverse). Note the generator registers
