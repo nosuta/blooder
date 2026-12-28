@@ -118,8 +118,9 @@ codegen second, CLI rewrite last, web last.
       interim distribution matches Phase 4). It also generates message
       structs with marshal/unmarshal over `blooder.pb` wire helpers
       (sint/fixed/float bits included). Limitations: client-streaming
-      methods skipped (blooder parity), map/oneof/group fields rejected
-      with a plugin error. Supervisor dispatch goes through the new
+      methods skipped (blooder parity), group fields rejected
+      with a plugin error (map/oneof support added for Phase 7
+      Step 3, see there). Supervisor dispatch goes through the new
       shareable `blooder.rpc.Handler` service + `EntryPoint` service
       (fn-valued hooks hit a blood 0.0.25 lowering bug); blooder's
       built-in echo handler became `EchoHandlerLive`.
@@ -252,6 +253,23 @@ codegen second, CLI rewrite last, web last.
       concord store, Emoji/Pins ported against StubEngine, Message
       501 stub; native smoke + web node check + flutter analyze all
       pass. Web Init fails closed until the OPFS store lands.)
+      (Step 3 prerequisite done 2026-12-28: concord-blood `client`
+      facade has landed, and the plugin now supports map fields
+      (`Map<K, V>`; sorted-key marshal; entry key/value written
+      unconditionally like Go) and oneofs (payload enum field with
+      `.None`; set members marshal even at proto3 defaults), plus
+      keyword-method escaping (`Move` → `move_`) and the
+      reverse-caller `needs`/`fails` clause-order fix — the full
+      nosuta surface exposed both. nosuta `pb/` regenerated for all
+      19 protos (`*.blooder.blood` replaces `*.godash.blood`),
+      501 stub layers for the 15 unported services in
+      `rpc/stubs.blood`; native smoke (incl. Account/Invite 501 +
+      Discover stream Done), web node check, `flutter analyze`
+      and blooder `scripts/parity.sh` core all pass. Remaining
+      Step 3: per-service handler ports against `concord.client`,
+      the full entrypoint port, and the still-open web decisions
+      (OPFS store, NIP-07 reverse). Note the generator registers
+      all 4 streaming paths (incl. Discover, which Go did not).)
 - [ ] Parity gates vs blooder: wire vectors, ring-layout JSON checks
       (Go+Blood+Dart three-way), benchmark numbers, `flutter analyze`
       clean, web worker protocol tests ported.

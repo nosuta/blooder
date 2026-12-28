@@ -143,6 +143,23 @@ pub fn put_str(mut out: Vec<u8>, field: u64, s: str) {
     }
 }
 
+/// Unconditional variants for oneof members: a set oneof member is
+/// written even at its proto3 default (presence semantics), unlike
+/// put_str/put_bytes above which skip empty values.
+pub fn put_str_always(mut out: Vec<u8>, field: u64, s: str) {
+    put_tag(mut out, field, 2u64)
+    let bs = std.bytes.Bytes.new()
+    bs.push_str(s)
+    put_varint(mut out, bs.len())
+    out.push_bytes(bs.view_of())
+}
+
+pub fn put_bytes_always(mut out: Vec<u8>, field: u64, data: [u8]) {
+    put_tag(mut out, field, 2u64)
+    put_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
 pub fn read_varint(data: [u8], mut pos: u64) -> u64 fails { std.Malformed } {
     loop (shift: u64 = 0u64, acc: u64 = 0u64) {
         if pos >= data.len() {
@@ -948,6 +965,15 @@ test "pb wire helpers: sint zigzag, fixed and float bits round-trip" {
 
     assert zigzag32(-2i32) == 3u64
     assert zigzag64(-1i64) == 1u64
+
+    // Oneof unconditional puts write the tag even for empty values:
+    // field 1, "" -> tag 0x0a, len 0.
+    let out6b: Vec<u8> = []
+    put_str_always(mut out6b, 1u64, "")
+    assert out6b == [10u8, 0u8]
+    let out6c: Vec<u8> = []
+    put_bytes_always(mut out6c, 2u64, [])
+    assert out6c == [18u8, 0u8]
 }
 
 test "pb wire helpers: fixed32 truncated fails" {

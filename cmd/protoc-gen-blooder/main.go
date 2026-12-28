@@ -19,9 +19,12 @@
 //
 // Generated Blood goes in the directory matching that namespace
 // suffix (e.g. blood_package=blooderapp, proto package pb ->
-// blooderapp/pb/*.blooder.blood). Client-streaming methods, map
-// fields, oneofs and groups are rejected or skipped (see
-// generateFile); everything else from the blooder template protos is
+// blooderapp/pb/*.blooder.blood). Client-streaming methods and
+// groups are rejected or skipped (see generateFile); map fields
+// become Map<K, V> (marshaled in sorted key order, matching the Go
+// generator) and oneofs become a payload enum field named after the
+// oneof with a None variant (proto3 optional / synthetic oneofs are
+// rejected); everything else from the blooder template protos is
 // supported.
 package main
 
@@ -82,6 +85,12 @@ func fieldName(protoName string) string {
 		name += "_"
 	}
 	return name
+}
+
+// methodName is the Blood handler-method name for an RPC method:
+// snake_case, keyword-escaped like field names (Move -> move_).
+func methodName(m *protogen.Method) string {
+	return fieldName(snake(string(m.Desc.Name())))
 }
 
 // snake converts CamelCase to snake_case (ServerStream -> server_stream,
@@ -173,6 +182,10 @@ func baseBloodType(c *genCtx, f *protogen.Field) string {
 }
 
 func fieldBloodType(c *genCtx, f *protogen.Field) string {
+	if f.Desc.IsMap() {
+		keyF, valF := mapEntryFields(f)
+		return "Map<" + baseBloodType(c, keyF) + ", " + baseBloodType(c, valF) + ">"
+	}
 	t := baseBloodType(c, f)
 	if f.Desc.IsList() {
 		return "Vec<" + t + ">"
@@ -180,7 +193,16 @@ func fieldBloodType(c *genCtx, f *protogen.Field) string {
 	return t
 }
 
+// mapEntryFields returns the (key, value) fields of a map field's
+// synthetic entry message.
+func mapEntryFields(f *protogen.Field) (*protogen.Field, *protogen.Field) {
+	return f.Message.Fields[0], f.Message.Fields[1]
+}
+
 func defaultValue(c *genCtx, f *protogen.Field) string {
+	if f.Desc.IsMap() {
+		return "Map.new()"
+	}
 	if f.Desc.IsList() {
 		return "[]"
 	}
@@ -433,18 +455,110 @@ func fileBase(prefix string) string {
 func validateFile(file *protogen.File) error {
 	for _, msg := range file.Messages {
 		for _, f := range msg.Fields {
-			if f.Desc.IsMap() {
-				return fmt.Errorf("protoc-gen-blooder: map field %s.%s is not supported", msg.Desc.FullName(), f.Desc.Name())
-			}
-			if f.Desc.ContainingOneof() != nil {
-				return fmt.Errorf("protoc-gen-blooder: oneof field %s.%s is not supported", msg.Desc.FullName(), f.Desc.Name())
-			}
 			if f.Desc.Kind() == protoreflect.GroupKind {
 				return fmt.Errorf("protoc-gen-blooder: group field %s.%s is not supported", msg.Desc.FullName(), f.Desc.Name())
+			}
+			if oo := f.Desc.ContainingOneof(); oo != nil && strings.HasPrefix(string(oo.Name()), "_") {
+				// Synthetic oneofs back proto3 `optional` fields;
+				// presence tracking for those is not generated.
+				return fmt.Errorf("protoc-gen-blooder: proto3 optional field %s.%s is not supported", msg.Desc.FullName(), f.Desc.Name())
+			}
+			if f.Desc.IsMap() {
+				keyF, valF := mapEntryFields(f)
+				switch keyF.Desc.Kind() {
+				case protoreflect.BoolKind, protoreflect.Int32Kind, protoreflect.Int64Kind,
+					protoreflect.Uint32Kind, protoreflect.Uint64Kind,
+					protoreflect.Sint32Kind, protoreflect.Sint64Kind,
+					protoreflect.Fixed32Kind, protoreflect.Fixed64Kind,
+					protoreflect.Sfixed32Kind, protoreflect.Sfixed64Kind,
+					protoreflect.StringKind:
+				default:
+					return fmt.Errorf("protoc-gen-blooder: map field %s.%s has unsupported key kind %s", msg.Desc.FullName(), f.Desc.Name(), keyF.Desc.Kind())
+				}
+				if valF.Desc.Kind() == protoreflect.GroupKind {
+					return fmt.Errorf("protoc-gen-blooder: group field %s.%s is not supported", msg.Desc.FullName(), f.Desc.Name())
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// pascalCase converts a snake_case proto name to PascalCase for
+// enum variant names (next_cursor -> NextCursor).
+func pascalCase(s string) string {
+	var b strings.Builder
+	for _, part := range strings.Split(s, "_") {
+		if part == "" {
+			continue
+		}
+		b.WriteString(strings.ToUpper(part[:1]))
+		b.WriteString(part[1:])
+	}
+	return b.String()
+}
+
+// oneofEnumName names the payload enum generated for a oneof: the
+// message's flat name plus Kind, disambiguated by the oneof name
+// when a message declares several oneofs.
+func oneofEnumName(flat string, msg *protogen.Message, oo *protogen.Oneof) string {
+	if len(msg.Oneofs) == 1 {
+		return flat + "Kind"
+	}
+	return flat + pascalCase(string(oo.Desc.Name())) + "Kind"
+}
+
+// containingOneof returns the generated oneof a field belongs to,
+// or nil for plain fields.
+func containingOneof(msg *protogen.Message, f *protogen.Field) *protogen.Oneof {
+	oo := f.Desc.ContainingOneof()
+	if oo == nil {
+		return nil
+	}
+	for _, cand := range msg.Oneofs {
+		if cand.Desc == oo {
+			return cand
+		}
+	}
+	return nil
+}
+
+// messageStructFields is the generated struct layout: plain fields
+// in declaration order, with each oneof collapsed to a single enum
+// field (named after the oneof) at its first member's position.
+type messageStructField struct {
+	name  string
+	typ   string
+	def   string
+	oneof *protogen.Oneof // non-nil for the enum field
+}
+
+func messageStructFields(c *genCtx, msg *protogen.Message) []messageStructField {
+	flat := flattenName(msg.Desc)
+	var out []messageStructField
+	emitted := map[*protogen.Oneof]bool{}
+	for _, f := range msg.Fields {
+		if oo := containingOneof(msg, f); oo != nil {
+			if emitted[oo] {
+				continue
+			}
+			emitted[oo] = true
+			enumName := oneofEnumName(flat, msg, oo)
+			out = append(out, messageStructField{
+				name:  fieldName(string(oo.Desc.Name())),
+				typ:   enumName,
+				def:   ".None",
+				oneof: oo,
+			})
+			continue
+		}
+		out = append(out, messageStructField{
+			name: fieldName(string(f.Desc.Name())),
+			typ:  fieldBloodType(c, f),
+			def:  defaultValue(c, f),
+		})
+	}
+	return out
 }
 
 func collectPushMessages(file *protogen.File) []*protogen.Message {
@@ -502,24 +616,29 @@ func msgFieldsOf(f *protogen.Field) []*protogen.Message {
 func emitMessage(b *strings.Builder, ctx *genCtx, msg *protogen.Message) {
 	typeName := ctx.typeName(msg.Desc)
 	flat := flattenName(msg.Desc)
+	fields := messageStructFields(ctx, msg)
+
+	for _, oo := range msg.Oneofs {
+		emitOneofEnum(b, ctx, msg, flat, oo)
+	}
 
 	if !hasFloatChain(msg, map[string]bool{}) {
 		b.WriteString("@derive(Eq)\n")
 	}
 	fmt.Fprintf(b, "pub struct %s {\n", flat)
-	for _, f := range msg.Fields {
-		fmt.Fprintf(b, "    %s: %s = %s,\n", fieldName(string(f.Desc.Name())), fieldBloodType(ctx, f), defaultValue(ctx, f))
+	for _, f := range fields {
+		fmt.Fprintf(b, "    %s: %s = %s,\n", f.name, f.typ, f.def)
 	}
 	b.WriteString("}\n\n")
 
 	// new()
 	fmt.Fprintf(b, "pub fn %s.new() -> %s {\n", typeName, typeName)
-	if len(msg.Fields) == 0 {
+	if len(fields) == 0 {
 		fmt.Fprintf(b, "    %s {}\n", flat)
 	} else {
 		var parts []string
-		for _, f := range msg.Fields {
-			parts = append(parts, fmt.Sprintf("%s: %s", fieldName(string(f.Desc.Name())), defaultValue(ctx, f)))
+		for _, f := range fields {
+			parts = append(parts, fmt.Sprintf("%s: %s", f.name, f.def))
 		}
 		fmt.Fprintf(b, "    %s { %s }\n", flat, strings.Join(parts, ", "))
 	}
@@ -529,12 +648,39 @@ func emitMessage(b *strings.Builder, ctx *genCtx, msg *protogen.Message) {
 	emitUnmarshal(b, ctx, msg, flat, typeName)
 }
 
+// emitOneofEnum emits the payload enum for one oneof: one variant
+// per member (named by the PascalCase field name, carrying the
+// member's Blood type) plus None for the unset state.
+func emitOneofEnum(b *strings.Builder, ctx *genCtx, msg *protogen.Message, flat string, oo *protogen.Oneof) {
+	if !hasFloatChain(msg, map[string]bool{}) {
+		b.WriteString("@derive(Eq)\n")
+	}
+	fmt.Fprintf(b, "pub enum %s {\n", oneofEnumName(flat, msg, oo))
+	for _, f := range oo.Fields {
+		fmt.Fprintf(b, "    %s(%s),\n", pascalCase(string(f.Desc.Name())), baseBloodType(ctx, f))
+	}
+	b.WriteString("    None,\n}\n\n")
+}
+
 func emitMarshal(b *strings.Builder, ctx *genCtx, msg *protogen.Message, flat string) {
 	fmt.Fprintf(b, "pub fn %s.marshal(m: %s) -> Vec<u8> {\n", flat, flat)
 	b.WriteString("    let out: Vec<u8> = []\n")
+	emittedOneofs := map[*protogen.Oneof]bool{}
 	for _, f := range sortedFields(msg) {
+		if oo := containingOneof(msg, f); oo != nil {
+			if emittedOneofs[oo] {
+				continue
+			}
+			emittedOneofs[oo] = true
+			emitOneofMarshal(b, ctx, msg, flat, oo)
+			continue
+		}
 		name := fieldName(string(f.Desc.Name()))
 		expr := "m." + name
+		if f.Desc.IsMap() {
+			emitMapMarshal(b, ctx, f, expr)
+			continue
+		}
 		if f.Desc.IsList() {
 			emitRepeatedMarshal(b, ctx, f, expr)
 			continue
@@ -547,6 +693,87 @@ func emitMarshal(b *strings.Builder, ctx *genCtx, msg *protogen.Message, flat st
 		}
 	}
 	b.WriteString("    out\n}\n\n")
+}
+
+// alwaysMarshalLines returns unconditional put statements for one
+// singular value into outVar: no proto3-default skipping (used for
+// oneof members and map entries, where presence is meaningful).
+func alwaysMarshalLines(ctx *genCtx, f *protogen.Field, valExpr, outVar string) []string {
+	n := int(f.Desc.Number())
+	switch f.Desc.Kind() {
+	case protoreflect.StringKind:
+		return []string{fmt.Sprintf("blooder.pb.put_str_always(mut %s, %du64, %s)", outVar, n, valExpr)}
+	case protoreflect.BytesKind:
+		return []string{fmt.Sprintf("blooder.pb.put_bytes_always(mut %s, %du64, %s.view_of())", outVar, n, valExpr)}
+	case protoreflect.MessageKind:
+		return []string{fmt.Sprintf("blooder.pb.put_len_msg(mut %s, %du64, %s.marshal())", outVar, n, valExpr)}
+	default:
+		line := strings.Replace(appendScalar(ctx, f, valExpr), "mut out", "mut "+outVar, 1)
+		return []string{
+			fmt.Sprintf("blooder.pb.put_tag(mut %s, %du64, %du64)", outVar, n, wireType(f)),
+			line,
+		}
+	}
+}
+
+// emitOneofMarshal emits a match over the oneof enum field. Members
+// are written unconditionally (oneof presence semantics: a set int64
+// member with value 0 still goes on the wire).
+func emitOneofMarshal(b *strings.Builder, ctx *genCtx, msg *protogen.Message, flat string, oo *protogen.Oneof) {
+	fmt.Fprintf(b, "    match m.%s {\n", fieldName(string(oo.Desc.Name())))
+	for _, f := range oo.Fields {
+		variant := pascalCase(string(f.Desc.Name()))
+		lines := alwaysMarshalLines(ctx, f, "v", "out")
+		if len(lines) == 1 {
+			fmt.Fprintf(b, "        .%s(v) => %s,\n", variant, lines[0])
+		} else {
+			fmt.Fprintf(b, "        .%s(v) => {\n", variant)
+			for _, line := range lines {
+				fmt.Fprintf(b, "            %s\n", line)
+			}
+			b.WriteString("        }\n")
+		}
+	}
+	b.WriteString("        .None => {}\n    }\n")
+}
+
+// emitMapMarshal emits one length-delimited entry message per map
+// pair (field 1 = key, field 2 = value). Both entry fields are
+// written unconditionally, matching the Go generator (an empty key
+// or value still goes on the wire). Keys are emitted in sorted
+// order for deterministic bytes — Go's map order is random, and
+// parsers accept any order — except bool keys, which have no order
+// and emit in iteration order.
+func emitMapMarshal(b *strings.Builder, ctx *genCtx, f *protogen.Field, expr string) {
+	n := int(f.Desc.Number())
+	keyF, valF := mapEntryFields(f)
+	entryBody := func(indent string) {
+		for _, ef := range []struct {
+			f       *protogen.Field
+			valExpr string
+		}{{keyF, "k"}, {valF, "v"}} {
+			for _, line := range alwaysMarshalLines(ctx, ef.f, ef.valExpr, "entry") {
+				fmt.Fprintf(b, "%s%s\n", indent, line)
+			}
+		}
+		fmt.Fprintf(b, "%sblooder.pb.put_len_msg(mut out, %du64, entry)\n", indent, n)
+	}
+	b.WriteString("    {\n")
+	if keyF.Desc.Kind() != protoreflect.BoolKind {
+		fmt.Fprintf(b, "        let mkeys: Vec<%s> = []\n", baseBloodType(ctx, keyF))
+		b.WriteString("        for k in " + expr + ".keys_view() {\n            mkeys.push(k.clone())\n        }\n")
+		b.WriteString("        let i = 1u64\n        while i < mkeys.len() {\n            let key = mkeys[i].clone()\n            let j = i\n            while j > 0u64 && mkeys[j - 1u64] > key {\n                mkeys[j] = mkeys[j - 1u64].clone()\n                j -= 1u64\n            }\n            mkeys[j] = key\n            i += 1u64\n        }\n")
+		b.WriteString("        for k in mkeys.view_of() {\n")
+		fmt.Fprintf(b, "            match %s.get_view(k) {\n                .Some(v) => {\n                    let entry: Vec<u8> = []\n", expr)
+		entryBody("                    ")
+		b.WriteString("                }\n                .None => {}\n            }\n        }\n")
+	} else {
+		b.WriteString("        for k in " + expr + ".keys_view() {\n")
+		fmt.Fprintf(b, "            match %s.get_view(k) {\n                .Some(v) => {\n                    let entry: Vec<u8> = []\n", expr)
+		entryBody("                    ")
+		b.WriteString("                }\n                .None => {}\n            }\n        }\n")
+	}
+	b.WriteString("    }\n")
 }
 
 func emitRepeatedMarshal(b *strings.Builder, ctx *genCtx, f *protogen.Field, expr string) {
@@ -578,26 +805,24 @@ func emitRepeatedMarshal(b *strings.Builder, ctx *genCtx, f *protogen.Field, exp
 }
 
 func emitUnmarshal(b *strings.Builder, ctx *genCtx, msg *protogen.Message, flat, typeName string) {
+	fields := messageStructFields(ctx, msg)
 	fmt.Fprintf(b, "pub fn %s.unmarshal(data: [u8]) -> %s fails { std.Malformed } {\n", flat, typeName)
 	b.WriteString("    let pos: u64 = 0\n")
-	for _, f := range msg.Fields {
-		name := fieldName(string(f.Desc.Name()))
-		typ := fieldBloodType(ctx, f)
-		fmt.Fprintf(b, "    let %s: %s = %s\n", name, typ, defaultValue(ctx, f))
+	for _, f := range fields {
+		fmt.Fprintf(b, "    let %s: %s = %s\n", f.name, f.typ, f.def)
 	}
 	b.WriteString("    loop {\n")
 	b.WriteString("        if pos >= data.len() {\n            break\n        }\n")
 	b.WriteString("        let (field_no, wire) = blooder.pb.read_tag(data, mut pos)?\n")
 	b.WriteString("        match (field_no, wire) {\n")
 	for _, f := range sortedFields(msg) {
-		emitUnmarshalArms(b, ctx, f)
+		emitUnmarshalArms(b, ctx, msg, f)
 	}
 	b.WriteString("            _ => blooder.pb.skip_field(data, mut pos, wire)?,\n")
 	b.WriteString("        }\n    }\n")
 	var parts []string
-	for _, f := range msg.Fields {
-		nm := fieldName(string(f.Desc.Name()))
-		parts = append(parts, fmt.Sprintf("%s: %s", nm, nm))
+	for _, f := range fields {
+		parts = append(parts, fmt.Sprintf("%s: %s", f.name, f.name))
 	}
 	if len(parts) == 0 {
 		fmt.Fprintf(b, "    %s {}\n", flat)
@@ -607,10 +832,19 @@ func emitUnmarshal(b *strings.Builder, ctx *genCtx, msg *protogen.Message, flat,
 	b.WriteString("}\n\n")
 }
 
-func emitUnmarshalArms(b *strings.Builder, ctx *genCtx, f *protogen.Field) {
+func emitUnmarshalArms(b *strings.Builder, ctx *genCtx, msg *protogen.Message, f *protogen.Field) {
 	n := int(f.Desc.Number())
 	name := fieldName(string(f.Desc.Name()))
 	wt := wireType(f)
+	if oo := containingOneof(msg, f); oo != nil {
+		// Last member on the wire wins, per protobuf oneof semantics.
+		fmt.Fprintf(b, "            (%du64, %du64) => %s = .%s(%s),\n", n, wt, fieldName(string(oo.Desc.Name())), pascalCase(string(f.Desc.Name())), readSingularExpr(ctx, f))
+		return
+	}
+	if f.Desc.IsMap() {
+		emitMapUnmarshalArm(b, ctx, f, name)
+		return
+	}
 	if !f.Desc.IsList() {
 		expr := readSingularExpr(ctx, f)
 		fmt.Fprintf(b, "            (%du64, %du64) => %s = %s,\n", n, wt, name, expr)
@@ -635,12 +869,51 @@ func emitUnmarshalArms(b *strings.Builder, ctx *genCtx, f *protogen.Field) {
 	fmt.Fprintf(b, "            (%du64, 2u64) => %s.push(%s),\n", n, name, readSingularExpr(ctx, f))
 }
 
+// emitMapUnmarshalArm parses one map entry message (field 1 = key,
+// field 2 = value; unknown entry fields skipped) and inserts the
+// pair. A repeated key overwrites, per protobuf map semantics.
+func emitMapUnmarshalArm(b *strings.Builder, ctx *genCtx, f *protogen.Field, name string) {
+	n := int(f.Desc.Number())
+	keyF, valF := mapEntryFields(f)
+	fmt.Fprintf(b, "            (%du64, 2u64) => {\n", n)
+	b.WriteString("                let ebody = blooder.pb.read_len_bytes(data, mut pos)?\n")
+	b.WriteString("                let epos: u64 = 0\n")
+	fmt.Fprintf(b, "                let ekey: %s = %s\n", baseBloodType(ctx, keyF), defaultValue(ctx, keyF))
+	fmt.Fprintf(b, "                let eval: %s = %s\n", baseBloodType(ctx, valF), defaultValue(ctx, valF))
+	b.WriteString("                loop {\n")
+	b.WriteString("                    if epos >= ebody.len() {\n                        break\n                    }\n")
+	b.WriteString("                    let (efield, ew) = blooder.pb.read_tag(ebody.view_of(), mut epos)?\n")
+	b.WriteString("                    match (efield, ew) {\n")
+	for _, ef := range []struct {
+		f    *protogen.Field
+		var_ string
+		no   int
+	}{{keyF, "ekey", 1}, {valF, "eval", 2}} {
+		expr := readSingularExprAt(ctx, ef.f, "ebody.view_of()", "epos")
+		fmt.Fprintf(b, "                        (%du64, %du64) => %s = %s,\n", ef.no, wireType(ef.f), ef.var_, expr)
+	}
+	b.WriteString("                        _ => blooder.pb.skip_field(ebody.view_of(), mut epos, ew)?,\n")
+	b.WriteString("                    }\n                }\n")
+	fmt.Fprintf(b, "                %s.insert(ekey, eval)\n", name)
+	b.WriteString("            }\n")
+}
+
 func readSingularExpr(ctx *genCtx, f *protogen.Field) string {
+	return readSingularExprAt(ctx, f, "data", "pos")
+}
+
+// readSingularExprAt reads one singular value from dataExpr at the
+// mutable cursor variable posVar.
+func readSingularExprAt(ctx *genCtx, f *protogen.Field, dataExpr, posVar string) string {
 	if f.Desc.Kind() == protoreflect.MessageKind {
 		t := ctx.typeName(f.Message.Desc)
-		return fmt.Sprintf("%s.unmarshal(blooder.pb.read_len_bytes(data, mut pos)?.view_of())?", t)
+		return fmt.Sprintf("%s.unmarshal(blooder.pb.read_len_bytes(%s, mut %s)?.view_of())?", t, dataExpr, posVar)
 	}
-	return readScalarExpr(f, "data")
+	s := readScalarExpr(f, dataExpr)
+	if posVar != "pos" {
+		s = strings.ReplaceAll(s, "mut pos", "mut "+posVar)
+	}
+	return s
 }
 
 // readScalarExprPacked reads from the packed body using p2 as cursor.
@@ -668,7 +941,7 @@ func emitHandlerService(b *strings.Builder, ctx *genCtx, svc *protogen.Service) 
 		if m.Desc.IsStreamingClient() {
 			continue // client-streaming is not supported (blooder parity)
 		}
-		mname := snake(string(m.Desc.Name()))
+		mname := methodName(m)
 		req := ctx.typeName(m.Input.Desc)
 		if m.Desc.IsStreamingServer() {
 			fmt.Fprintf(b, "    fn %s(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: %s, poster: blooder.rpc.Poster)\n", mname, req)
@@ -704,7 +977,7 @@ func emitDispatcher(b *strings.Builder, ctx *genCtx, svc *protogen.Service) {
 		if m.Desc.IsStreamingClient() {
 			continue
 		}
-		mname := snake(string(m.Desc.Name()))
+		mname := methodName(m)
 		reqType := ctx.typeName(m.Input.Desc)
 		path := methodPath(svc, m)
 		fmt.Fprintf(b, "    if req.path == \"%s\" {\n", path)
@@ -734,7 +1007,7 @@ func emitReverseCallers(b *strings.Builder, ctx *genCtx, svc *protogen.Service) 
 		reqType := ctx.typeName(m.Input.Desc)
 		respType := ctx.typeName(m.Output.Desc)
 		fmt.Fprintf(b, "/// Reverse-calls Dart for %s and waits for the reply.\n", path)
-		fmt.Fprintf(b, "pub fn %s(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: %s) -> %s fails { blooder.rpc.RpcError } needs { blooder.rpc.Transport, std.tasks.Tasks } {\n", fnName, reqType, respType)
+		fmt.Fprintf(b, "pub fn %s(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: %s) -> %s needs { blooder.rpc.Transport, std.tasks.Tasks } fails { blooder.rpc.RpcError } {\n", fnName, reqType, respType)
 		fmt.Fprintf(b, "    let reply = blooder.rpc.reverse_call(ctx, src, blooder.pb.Push { type_: \"%s\", payload: req.marshal(), reverse_port: 0 })\n", path)
 		b.WriteString("    match reply {\n")
 		fmt.Fprintf(b, "        .Some(bytes) => %s.unmarshal(bytes.view_of()) catch { _ => fail blooder.rpc.RpcError { code: 400, message: \"malformed reverse response\" } },\n", respType)

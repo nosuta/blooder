@@ -287,6 +287,13 @@ pb subset (message/emoji/pins; plugin oneof/map gap blocks
 discover/event/invite), EntryPointLive opening+migrating the real
 concord store, Emoji/Pins ported against StubEngine, Message 501
 stub — native smoke, web node check and `flutter analyze` all pass
-(web Init fails closed until the OPFS store). Step 3 (full port)
-sequences after concord-blood's client facade + plugin map/oneof
-support. See `docs/TODO.md`.
+(web Init fails closed until the OPFS store). Step 3 prerequisite
+landed since 2026-12-28: the plugin now generates map fields
+(`Map<K, V>`, sorted-key marshal, unconditional entry fields) and
+oneofs (payload enum + `.None`, presence-correct marshal), plus
+keyword-method escaping (`Move` → `move_`) and the reverse-caller
+`needs`/`fails` ordering fix; concord-blood's `client` facade has
+landed. nosuta pb is regenerated for all 19 protos with 501 stub
+layers for the 15 unported services (native smoke + web node
+check + `flutter analyze` + parity all pass); the per-service
+handler ports against `concord.client` remain. See `docs/TODO.md`.

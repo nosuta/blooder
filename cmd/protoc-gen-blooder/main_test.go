@@ -224,7 +224,7 @@ func TestPluginReverseAndPush(t *testing.T) {
 		t.Fatalf("missing .blooder.blood; files: %v", keys(files))
 	}
 	for _, want := range []string{
-		"pub fn echo_reverse_ask(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: M) -> M fails { blooder.rpc.RpcError }",
+		"pub fn echo_reverse_ask(ctx: blooder.rpc.Ctx, src: std.tasks.CancelSource, req: M) -> M needs { blooder.rpc.Transport, std.tasks.Tasks } fails { blooder.rpc.RpcError }",
 		"blooder.rpc.reverse_call(ctx, src, blooder.pb.Push { type_: \"/test.EchoReverseService/Ask\"",
 		"pub fn send_push_tick(ctx: blooder.rpc.Ctx, msg: PushTick) -> bool",
 		"type_: \"test.PushTick\"",
@@ -279,29 +279,225 @@ func TestPluginRepeatedPacked(t *testing.T) {
 	_ = protoreflect.FieldNumber(0)
 }
 
-func TestPluginRejectsOneof(t *testing.T) {
+// TestPluginOneofEnum checks that a oneof becomes a payload enum
+// field (message + scalar members, None unset variant) with
+// unconditional marshal arms and enum-assigning unmarshal arms.
+func TestPluginOneofEnum(t *testing.T) {
 	fd := &descriptorpb.FileDescriptorProto{
 		Name:    proto.String("oneof.proto"),
 		Package: proto.String("test"),
 		Syntax:  proto.String("proto3"),
 		Options: &descriptorpb.FileOptions{GoPackage: proto.String("example.com/test/pb")},
-		MessageType: []*descriptorpb.DescriptorProto{{
-			Name:      proto.String("M"),
-			OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: proto.String("choice")}},
-			Field: []*descriptorpb.FieldDescriptorProto{{
-				Name:       proto.String("a"),
-				Number:     proto.Int32(1),
-				Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-				Type:       descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
-				OneofIndex: proto.Int32(0),
-			}},
-		}},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Inner"),
+				Field: []*descriptorpb.FieldDescriptorProto{{
+					Name:   proto.String("v"),
+					Number: proto.Int32(1),
+					Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				}},
+			},
+			{
+				Name:      proto.String("M"),
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: proto.String("choice")}},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:       proto.String("inner"),
+						Number:     proto.Int32(1),
+						Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:       descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName:   proto.String(".test.Inner"),
+						OneofIndex: proto.Int32(0),
+					},
+					{
+						Name:       proto.String("next_cursor"),
+						Number:     proto.Int32(2),
+						Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:       descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+						OneofIndex: proto.Int32(0),
+					},
+					{
+						Name:       proto.String("label"),
+						Number:     proto.Int32(3),
+						Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:       descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						OneofIndex: proto.Int32(0),
+					},
+				},
+			},
+		},
 	}
 	req := &pluginpb.CodeGeneratorRequest{
 		FileToGenerate: []string{"oneof.proto"},
 		ProtoFile:      []*descriptorpb.FileDescriptorProto{fd},
 	}
+	files, err := generateBloodFiles(t, req)
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	content, _ := findSuffix(files, ".blooder.blood")
+	for _, want := range []string{
+		"pub enum MKind {",
+		"Inner(Inner),",
+		"NextCursor(i64),",
+		"Label(str),",
+		"    None,",
+		"choice: MKind = .None,",
+		"    match m.choice {",
+		".Inner(v) => blooder.pb.put_len_msg(mut out, 1u64, v.marshal()),",
+		"blooder.pb.put_str_always(mut out, 3u64, v)",
+		".None => {}",
+		"(1u64, 2u64) => choice = .Inner(",
+		"(2u64, 0u64) => choice = .NextCursor(",
+		"(3u64, 2u64) => choice = .Label(",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf(".blooder.blood missing %q:\n%s", want, content)
+		}
+	}
+	// Members must not appear as plain struct fields.
+	if strings.Contains(content, "inner: Inner") || strings.Contains(content, "next_cursor: i64") {
+		t.Errorf("oneof members leaked as plain fields:\n%s", content)
+	}
+}
+
+// TestPluginMapField checks map fields become Map<K, V> with sorted
+// entry marshal and entry-message unmarshal.
+func TestPluginMapField(t *testing.T) {
+	fd := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("map.proto"),
+		Package: proto.String("test"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("example.com/test/pb")},
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("M"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:   proto.String("labels"),
+				Number: proto.Int32(1),
+				Label:  descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+				Type:   descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+				TypeName: proto.String(".test.M.LabelsEntry"),
+			}},
+			NestedType: []*descriptorpb.DescriptorProto{{
+				Name: proto.String("LabelsEntry"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:   proto.String("key"),
+						Number: proto.Int32(1),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					},
+					{
+						Name:   proto.String("value"),
+						Number: proto.Int32(2),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					},
+				},
+				Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+			}},
+		}},
+	}
+	req := &pluginpb.CodeGeneratorRequest{
+		FileToGenerate: []string{"map.proto"},
+		ProtoFile:      []*descriptorpb.FileDescriptorProto{fd},
+	}
+	files, err := generateBloodFiles(t, req)
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	content, _ := findSuffix(files, ".blooder.blood")
+	for _, want := range []string{
+		"labels: Map<str, str> = Map.new(),",
+		"let mkeys: Vec<str> = []",
+		"m.labels.get_view(k)",
+		"blooder.pb.put_len_msg(mut out, 1u64, entry)",
+		"(1u64, 2u64) => {",
+		"labels.insert(ekey, eval)",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf(".blooder.blood missing %q:\n%s", want, content)
+		}
+	}
+	// The synthetic entry message must not be emitted as a struct.
+	if strings.Contains(content, "struct MLabelsEntry") {
+		t.Errorf("map entry emitted as a struct:\n%s", content)
+	}
+}
+
+// TestPluginKeywordMethodName checks RPC methods whose snake_case
+// name is a Blood keyword (Move) are escaped (move_) in the handler
+// service and dispatcher, matching the layer-side spelling.
+func TestPluginKeywordMethodName(t *testing.T) {
+	fd := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("kw.proto"),
+		Package: proto.String("test"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("example.com/test/pb")},
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("M"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:   proto.String("v"),
+				Number: proto.Int32(1),
+				Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:   descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+			}},
+		}},
+		Service: []*descriptorpb.ServiceDescriptorProto{{
+			Name: proto.String("S"),
+			Method: []*descriptorpb.MethodDescriptorProto{{
+				Name:       proto.String("Move"),
+				InputType:  proto.String(".test.M"),
+				OutputType: proto.String(".test.M"),
+			}},
+		}},
+	}
+	req := &pluginpb.CodeGeneratorRequest{
+		FileToGenerate: []string{"kw.proto"},
+		ProtoFile:      []*descriptorpb.FileDescriptorProto{fd},
+	}
+	files, err := generateBloodFiles(t, req)
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	content, _ := findSuffix(files, ".blooder.blood")
+	for _, want := range []string{"fn move_(req: M)", "SHandler.move_(msg)"} {
+		if !strings.Contains(content, want) {
+			t.Errorf(".blooder.blood missing %q:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, "fn move(") {
+		t.Errorf("unescaped keyword method name:\n%s", content)
+	}
+}
+
+// TestPluginRejectsProto3Optional checks synthetic-oneof (proto3
+// optional) fields are still rejected with a clear error.
+func TestPluginRejectsProto3Optional(t *testing.T) {
+	fd := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("opt.proto"),
+		Package: proto.String("test"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("example.com/test/pb")},
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name:      proto.String("M"),
+			OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: proto.String("_a")}},
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:          proto.String("a"),
+				Number:        proto.Int32(1),
+				Label:         descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:          descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+				OneofIndex:    proto.Int32(0),
+				Proto3Optional: proto.Bool(true),
+			}},
+		}},
+	}
+	req := &pluginpb.CodeGeneratorRequest{
+		FileToGenerate: []string{"opt.proto"},
+		ProtoFile:      []*descriptorpb.FileDescriptorProto{fd},
+	}
 	if _, err := generateBloodFiles(t, req); err == nil {
-		t.Fatalf("oneof fields must be rejected")
+		t.Fatalf("proto3 optional fields must be rejected")
 	}
 }
