@@ -319,8 +319,12 @@ codegen second, CLI rewrite last, web last.
       via concord.client forget_account under Go's 8s budget,
       both drop sealed secret + index and fix the active
       account; logout keeps community data for re-import).
-      Remaining honest 501s: LoginNip07/LoginBunker, App dev
-      signer, Channel writers ledger, Message
+      Slice 19: App dev signer real (test-only NIP-07 fake:
+      EngineState gate flag, per-call secret, std.json signable
+      parse + nostr-blood Event.sign, nip44 via conversation
+      keys; signed JSON is Event.to_json field order).
+      Remaining honest 501s: LoginNip07/LoginBunker,
+      Channel writers ledger, Message
       AllHistory/ThreadReplies/RawEvent, Sync Run/Stop.
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
