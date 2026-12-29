@@ -323,7 +323,12 @@ codegen second, CLI rewrite last, web last.
       EngineState gate flag, per-call secret, std.json signable
       parse + nostr-blood Event.sign, nip44 via conversation
       keys; signed JSON is Event.to_json field order).
-      Remaining honest 501s: LoginNip07/LoginBunker,
+      Slice 20: LoginBunker real (add_bunker_account over a
+      transient pool, Go-shaped sealed bunker-accounts blob,
+      device-key reuse per target, offline keyer restore at
+      open, delete/logout drop the record; account lists now
+      include bunker accounts).
+      Remaining honest 501s: LoginNip07,
       Channel writers ledger, Message
       AllHistory/ThreadReplies/RawEvent, Sync Run/Stop.
       Remaining Step 3: per-service handler
