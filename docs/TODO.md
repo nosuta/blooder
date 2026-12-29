@@ -328,6 +328,12 @@ codegen second, CLI rewrite last, web last.
       device-key reuse per target, offline keyer restore at
       open, delete/logout drop the record; account lists now
       include bunker accounts).
+      Slice 21: Message AllHistory real (RecentMessages
+      composed in nosuta over per-channel history reads:
+      newest-limit per channel, rumor dedupe, ascending
+      (at,id) merge). Channel writers ledger stays 501 —
+      concord.client lacks the session ops and the
+      writers-send path is a future concord-blood slice.
       Remaining honest 501s: LoginNip07,
       Channel writers ledger, Message
       AllHistory/ThreadReplies/RawEvent, Sync Run/Stop.
