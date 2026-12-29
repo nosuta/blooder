@@ -7,21 +7,21 @@ namespace blooderapp
 /// clause: like RunCore, the export wires its own provide block.
 @export("gd_init")
 pub fn gd_init() -> u64 {
-    provide { blooder.web.WebTransport, blooder.web.JsHost, std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Clock.Live, blooderapp.rpc.AppHandlerLive, blooderapp.rpc.EntryPointLive, blooder.dart_api.Shim, blooderapp.rpc.CounterServer, blooderapp.rpc.EchoServer, blooderapp.rpc.CalcServer } {
+    provide { blooder.web.WebTransport, blooder.web.JsHost, std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Clock.Live, blooderapp.rpc.AppHandlerLive, blooderapp.rpc.EntryPointLive, blooder.dart_api.Shim, blooder.rpc.NoopBackgroundLoop, blooderapp.rpc.CounterServer, blooderapp.rpc.EchoServer, blooderapp.rpc.CalcServer } {
         blooder.web.web_init_with(["/pb.EchoService/ServerStream"])
     }
 }
 
 @export("gd_deliver")
 pub fn gd_deliver(raw: u64, data: [u8]) -> u64 {
-    provide { blooder.web.WebTransport, blooder.web.JsHost, std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Clock.Live, blooderapp.rpc.AppHandlerLive, blooderapp.rpc.EntryPointLive, blooder.dart_api.Shim, blooderapp.rpc.CounterServer, blooderapp.rpc.EchoServer, blooderapp.rpc.CalcServer } {
+    provide { blooder.web.WebTransport, blooder.web.JsHost, std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Clock.Live, blooderapp.rpc.AppHandlerLive, blooderapp.rpc.EntryPointLive, blooder.dart_api.Shim, blooder.rpc.NoopBackgroundLoop, blooderapp.rpc.CounterServer, blooderapp.rpc.EchoServer, blooderapp.rpc.CalcServer } {
         blooder.web.web_deliver(raw, data)
     }
 }
 
 @export("gd_pump")
 pub fn gd_pump(raw: u64, now_ms: u64) -> u64 {
-    provide { blooder.web.WebTransport, blooder.web.JsHost, std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Clock.Live, blooderapp.rpc.AppHandlerLive, blooderapp.rpc.EntryPointLive, blooder.dart_api.Shim, blooderapp.rpc.CounterServer, blooderapp.rpc.EchoServer, blooderapp.rpc.CalcServer } {
+    provide { blooder.web.WebTransport, blooder.web.JsHost, std.tasks.PoolTasks, std.sys.Fs.Empty, std.sys.Clock.Live, blooderapp.rpc.AppHandlerLive, blooderapp.rpc.EntryPointLive, blooder.dart_api.Shim, blooder.rpc.NoopBackgroundLoop, blooderapp.rpc.CounterServer, blooderapp.rpc.EchoServer, blooderapp.rpc.CalcServer } {
         blooder.web.web_pump(raw, now_ms)
     }
 }

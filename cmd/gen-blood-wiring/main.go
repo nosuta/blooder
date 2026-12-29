@@ -423,6 +423,11 @@ func (p *project) renderMainJs() string {
 		// the shim symbol is host-stubbed).
 		"blooder.dart_api.Shim",
 	)
+	if !p.hasBackgroundLoop {
+		// gd_pump drives BackgroundLoop.pump (web background
+		// steps); the noop keeps apps without a loop wired.
+		provides = append(provides, "blooder.rpc.NoopBackgroundLoop")
+	}
 	provides = append(provides, p.serverLayers()...)
 	if p.reverseSignerLayer != "" {
 		provides = append(provides, fmt.Sprintf("%s.rpc.%s", p.appName, p.reverseSignerLayer))

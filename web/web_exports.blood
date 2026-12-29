@@ -33,7 +33,7 @@ pub fn gd_deliver(raw: u64, data: [u8]) -> u64 {
 /// Watchdog/deadline scan hook (currently inert; see web_pump).
 @export("gd_pump")
 pub fn gd_pump(raw: u64, now_ms: u64) -> u64 {
-    provide { WebTransport, JsHost, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+    provide { WebTransport, JsHost, std.tasks.PoolTasks, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint, blooder.rpc.NoopBackgroundLoop } {
         web_pump(raw, now_ms)
     }
 }

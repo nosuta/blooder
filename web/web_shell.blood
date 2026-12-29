@@ -220,14 +220,17 @@ pub fn web_deliver(raw: u64, data: [u8]) -> u64 needs { blooder.rpc.Handler, blo
     state_handle
 }
 
-/// Deadline/watchdog scan for parity with the native supervisor:
-/// runs the shared overdue scan over the inflight registry. Between
-/// deliveries the registry is empty (dispatch is synchronous), so
-/// this is currently inert; it keeps gd_pump meaningful if handler
-/// suspension across deliveries ever becomes possible.
-pub fn web_pump(raw: u64, _now_ms: u64) -> u64 {
+/// Deadline/watchdog scan for parity with the native supervisor,
+/// plus one bounded background step (BackgroundLoop.pump): the
+/// web shell's cooperative progress point between deliveries
+/// (spawned loops cannot exist on wasm). The overdue scan is
+/// inert between deliveries (registry empty); the pump step is
+/// where background fetch/sync advances, driven by the JS host
+/// timer calling gd_pump (see worker.js bootstrap).
+pub fn web_pump(raw: u64, _now_ms: u64) -> u64 needs { blooder.rpc.BackgroundLoop } {
     let (state_handle, lease, state) = web_claim(raw)
     let _ = blooder.rpc.scan_timeouts(state.core)
+    blooder.rpc.BackgroundLoop.pump()
     std.hot.box_restore(move lease, move state)
     state_handle
 }

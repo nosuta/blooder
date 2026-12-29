@@ -1330,6 +1330,16 @@ if (
       });
       self.onmessage = (event) => host.handleMessage(event.data);
       await host.init();
+      // Background progress between deliveries: the wasm
+      // module cannot suspend across gd_* calls, so the host
+      // pumps periodically (queued behind any in-flight
+      // delivery) and the shell runs one bounded background
+      // step per pump (BackgroundLoop.pump).
+      setInterval(() => {
+        try {
+          host.pump();
+        } catch (_) { /* pump errors surface via the fatal channel */ }
+      }, 250);
     } catch (e) {
       console.error('blooder worker bootstrap failed:', e);
       try {

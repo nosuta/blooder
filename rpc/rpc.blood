@@ -467,10 +467,17 @@ pub fn spawn_background(key: str, payload: Vec<u8>) -> () needs { blooder.dart_a
 /// default when an app declares none).
 pub shareable service BackgroundLoop {
     fn run(key: str, payload: Vec<u8>) -> ()
+    /// One bounded background step on web (called from
+    /// gd_pump): natively the supervisor's loop tasks own
+    /// progress, so the default is a no-op and only the web
+    /// shell drives this. Implementations must return
+    /// promptly (the delivery thread is blocked meanwhile).
+    fn pump() -> ()
 }
 
 pub layer NoopBackgroundLoop: BackgroundLoop {
     fn run(_key: str, _payload: Vec<u8>) -> () {}
+    fn pump() -> () {}
 }
 
 /// One background loop invocation, transferred supervisor ->
