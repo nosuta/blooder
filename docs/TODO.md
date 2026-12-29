@@ -455,8 +455,16 @@ codegen second, CLI rewrite last, web last.
       vectors are the pb MarshalVT goldens in `blood test`, the
       ring JSON is cmp'd in parity, and the web protocol tests
       are `tool/web_smoke.mjs`.)
-- [ ] Tag/release flow mirrors blooder (pubspec version = tag; Blood
+- [x] Tag/release flow mirrors blooder (pubspec version = tag; Blood
       package tagged in lockstep; never move a published tag).
+      (Done 2026-12-29: `version: "0.1.0"` added to
+      `package.blood` as the SemVer source of truth (the Dart
+      half lives in the godash repo with its own versioning,
+      so lockstep here is Blood-package version == git tag),
+      `docs/RELEASING.md` written (bump → parity --full →
+      commit → annotated tag → push; published tags never
+      move), first tag `v0.1.0` cut locally on the slice-32
+      commits — push of branch + tag pending.)
 
 ## Open questions
 

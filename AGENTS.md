@@ -19,6 +19,8 @@ native/web backend implementation language is Blood.
   async envelope ~40–48µs p50 on macOS arm64). A port must measure against
   them, not assume.
 - **Pre-alpha Blood**: pin the toolchain; Blood crypto/TLS unaudited.
+- **Release lockstep**: `package.blood` `version` == git tag
+  `v<version>`; never move a published tag (`docs/RELEASING.md`).
 - `blood check` / `blood test` must pass for Blood code; Dart side stays
   clean under `flutter analyze` (0 issues).
 - Wasm builds need `source ~/.local/wasi-sdk-env.sh` (see `docs/TODO.md`).
