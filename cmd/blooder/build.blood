@@ -38,23 +38,80 @@ pub fn pass_has_flag(args: Vec<str>, flag: str) -> bool {
     false
 }
 
-fn blood_build(ctx: Ctx, entry: str, extra_args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+/// Blood's loader refuses symlinked dirs anywhere under the
+/// package root, and Flutter's build/ tree contains them
+/// (SourcePackages artifacts) once pub get has run — every
+/// blood build in the project root then fails at load.
+/// Stash build/ aside for the duration of a blood build
+/// and merge it back afterwards without clobbering files
+/// the build just produced (lib outputs land under build/).
+fn stash_build_dir(ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let build_dir = join_path(ctx.root.clone(), "build")
+    if !is_dir(build_dir.clone()) {
+        return ""
+    }
+    let aside_root = join_path(ctx.root.clone(), ".blooder")
+    let aside = join_path(aside_root.clone(), "build-aside")
+    let _ = rm_rf(aside.clone())
+    mkdir_p(aside_root.clone())
+    let _moved = run_sh_task("Stash build dir", ctx.root.clone(), "mv -- ${shell_quote(build_dir)} ${shell_quote(aside)}")
+    if is_dir(aside.clone()) {
+        aside
+    } else {
+        ""
+    }
+}
+
+fn restore_build_dir(ctx: Ctx, aside: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if aside.len() == 0u64 {
+        return
+    }
+    let build_dir = join_path(ctx.root.clone(), "build")
+    let _merged = run_sh_task("Restore build dir", ctx.root.clone(), "mkdir -p -- ${shell_quote(build_dir)} && cp -an -- ${shell_quote(aside)}/. ${shell_quote(build_dir)}/ && rm -rf -- ${shell_quote(aside)}")
+}
+
+/// Recreate `-o` output parents that stashing build/ removed.
+fn mkdir_output_parents(ctx: Ctx, extra_args: Vec<str>) -> () needs { std.sys.Fs } {
+    for i in 0..extra_args.len() {
+        if extra_args[i].clone() == "-o" && i + 1u64 < extra_args.len() {
+            let out_path = extra_args[i + 1u64].clone()
+            let parent = parent_of(out_path.clone())
+            if parent.len() > 0u64 {
+                if is_absolute(parent.clone()) {
+                    mkdir_p(parent)
+                } else {
+                    mkdir_p(join_path(ctx.root.clone(), parent))
+                }
+            }
+        }
+    }
+}
+
+fn blood_build(ctx: Ctx, entry: str, extra_args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let all: Vec<str> = ["build".clone(), entry.clone()]
     for a in extra_args.view_of() {
         all.push(a.clone())
     }
-    run_task("blood build ${entry}", "blood", all, ctx.root.clone())
+    let aside = stash_build_dir(ctx)
+    mkdir_output_parents(ctx, extra_args.clone())
+    let ok = run_task("blood build ${entry}", "blood", all, ctx.root.clone())
+    restore_build_dir(ctx, aside)
+    ok
 }
 
 /// Best-effort variant: child output on failure is dropped (the
 /// caller prints its own warning).
-fn blood_build_try(ctx: Ctx, entry: str, extra_args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+fn blood_build_try(ctx: Ctx, entry: str, extra_args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let all: Vec<str> = ["build".clone(), entry.clone()]
     let grown = all
     for a in extra_args.view_of() {
         grown.push(a.clone())
     }
-    match run_capture_quiet("blood", grown, ctx.root.clone()) {
+    let aside = stash_build_dir(ctx)
+    mkdir_output_parents(ctx, extra_args.clone())
+    let result = run_capture_quiet("blood", grown, ctx.root.clone())
+    restore_build_dir(ctx, aside)
+    match result {
         .Some(_) => {
             out_line("✓ blood build ${entry}")
             true
@@ -217,14 +274,21 @@ pub fn build_web_wasm(ctx: Ctx, dest: str) -> bool needs { std.sys.Fs, std.sys.E
         return false
     }
     let parent = parent_of(dest)
+    let parent_abs = if is_absolute(parent.clone()) {
+        parent.clone()
+    } else {
+        join_path(ctx.root.clone(), parent.clone())
+    }
     if parent.len() > 0u64 {
-        mkdir_p(join_path(ctx.root, parent))
+        mkdir_p(parent_abs.clone())
     }
     // Inline the wasm env instead of sourcing scripts/wasm-env.sh:
     // under `sh -c`, $0 is the shell name, not the script path, so
     // the script's blooder_root resolution breaks (BLOOD_CC=/wasmwrap).
+    // The build/ stash mirrors stash_build_dir (Blood's loader
+    // refuses Flutter's symlinked build artifacts at load).
     let ld_wrap = join_path(module_dir.clone(), "wasmwrap/wasm-ld")
-    let script = "export WASI_SDK=\"$${WASI_SDK:-$$HOME/.local/wasi-sdk-35.0-arm64-macos}\" && export BLOOD_CC=${shell_quote(cc_wrap)} && export BLOOD_WASM_LD=${shell_quote(ld_wrap)} && blood build ${app}.gd_init --target wasm32-unknown-unknown --emit cdylib -o ${shell_quote(dest)}"
+    let script = "aside=\"\"; if [ -d build ]; then mkdir -p .blooder; aside=.blooder/build-aside; rm -rf \"$$aside\"; mv build \"$$aside\" || aside=\"\"; fi; export WASI_SDK=\"$${WASI_SDK:-$$HOME/.local/wasi-sdk-35.0-arm64-macos}\"; export BLOOD_CC=${shell_quote(cc_wrap)}; export BLOOD_WASM_LD=${shell_quote(ld_wrap)}; mkdir -p -- ${shell_quote(parent_abs)}; blood build ${app}.gd_init --target wasm32-unknown-unknown --emit cdylib -o ${shell_quote(dest)}; rc=$$?; if [ -n \"$$aside\" ]; then mkdir -p build; cp -an \"$$aside\"/. build/; rm -rf \"$$aside\"; fi; exit $$rc"
     run_sh_task("Build web worker wasm", ctx.root.clone(), script)
 }
 

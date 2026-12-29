@@ -554,6 +554,15 @@ codegen second, CLI rewrite last, web last.
       (Unsafe-free accessors via generated inline code,
       PoolTasks-free library surface) — future work if
       tag-pinned template apps become a goal.
+      Slice 37 (2026-12-29): CLI stashes Flutter's build/
+      around blood builds. Blood's loader refuses the
+      symlinked dirs in build/ (SourcePackages artifacts),
+      which broke every `blooder web run` once pub get had
+      run. build_web_wasm's shell script and the native
+      blood_build helpers now move build/ aside during
+      the build and merge it back without clobbering fresh
+      outputs. Manual `blood build` in a Flutter project
+      still needs build/ moved aside by hand.
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
