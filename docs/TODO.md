@@ -534,6 +534,26 @@ codegen second, CLI rewrite last, web last.
       like blossom upload, live Sync streams (inert
       background loops, as before), real-extension
       testing (fake signer only).
+      Slice 36 (2026-12-29): nosuta standalone build.
+      Attempted to make nosuta consume blooder/concord/
+      nostr as .Git deps (tags cut: blooder v0.2.0,
+      concord v0.2.1/v0.2.2, nostr v0.1.0; concord's
+      submodule removed in favour of a .Git nostr dep).
+      Concord+nostr fetch-build natively, but blooder
+      cannot be consumed fetched on Blood 0.0.25:
+      external packages may not hold std.Unsafe needs
+      (hotlayout/dispatcher raw-pointer access), may not
+      wire std.tasks.PoolTasks in their own mains/tests
+      (checked graph-wide), and their C sources refuse
+      wasi-sdk headers outside the package root at wasm
+      link. Nosuta therefore vendors all three repos
+      under third_party/ with a committed root
+      workspace.blood (single clone builds standalone;
+      sync procedure in nosuta's third_party/README.md).
+      Fetched consumption needs blooder restructured
+      (Unsafe-free accessors via generated inline code,
+      PoolTasks-free library surface) — future work if
+      tag-pinned template apps become a goal.
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
