@@ -463,8 +463,8 @@ codegen second, CLI rewrite last, web last.
       so lockstep here is Blood-package version == git tag),
       `docs/RELEASING.md` written (bump → parity --full →
       commit → annotated tag → push; published tags never
-      move), first tag `v0.1.0` cut locally on the slice-32
-      commits — push of branch + tag pending.)
+      move), first tag `v0.1.0` cut on the slice-32 commits and
+      pushed 2026-12-29, branch and tag.)
 
 ## Open questions
 
