@@ -163,7 +163,13 @@ without new evidence:
   parity-only); stream handlers burst their frames. Egress is the
   `blooder.rpc.Transport` service: `DartTransport` natively,
   `WebTransport` on web (stamps `Response.request_port`, pushes
-  stamp 0, posts via the `host_post` import). `bridge.c` /
+  stamp 0, posts via the `host_post` import). The web store
+  does not use bsqlite's file VFS (toolchain wasm-Fs writes
+  never reach the host): `concord.store.JsDb` implements
+  sql.Db/sql.sqlite.Sqlite over the `host_db_request` JSON
+  protocol to worker.js's createJsDb (official sqlite3.js
+  OPFS build, downloaded by the CLI web build); app
+  store-open sites branch on `host_is_web`. `bridge.c` /
   `dart_api_dl.c` / `host_stub.c` are empty on wasm32
   (`#ifndef __wasm32__`); the linker runs with `--allow-undefined`
   (`wasmwrap/wasm-ld`) so shim symbols become host-stubbed imports
@@ -269,9 +275,14 @@ web-shell tests (host_stub log), `tool/web_smoke.mjs` against the
 bare wasm (envelope protocol + ring + fallback), and a template-app
 wasm build + node check (Init/Echo/ServerStream). Known web
 deviations: reverse calls fail after posting the Push, the 10s
-deadline cannot preempt, stream frames burst (see §6). SQLite/OPFS
-on web remains concord-blood's shim to compose (its TODO), not
-blooder's.
+deadline cannot preempt, stream frames burst (see §6). The
+web store bypasses bsqlite's file VFS (whose writes never
+reach the host — toolchain wasm-Fs bug, still present in
+0.0.26) via the JS-host SQLite: worker.js createJsDb loads
+the official sqlite3.js/sqlite3.wasm OPFS build (downloaded
+by the CLI web build, godash-style + OPFS quota patch) and
+concord.store.JsDb implements sql.Db over host_db_request;
+nosuta's store-open sites branch on host_is_web (see §6).
 
 Phase 6 (CLI rewrite) is in place since 2026-12-28: `cmd/blooder/`
 is a Blood CLI package (entry `blooder.main`) implementing
@@ -314,10 +325,10 @@ landed. nosuta pb is regenerated for all 19 protos with 501 stub
 layers for the 15 unported services (native smoke + web node
 check + `flutter analyze` + parity all pass). The per-service
 handler ports against `concord.client` then landed in nosuta
-Step 3 slices 1-32 (LoginNip07 included via the
-Transport stored-ctx + bounded reverse bridge; no 501s
-remain; web Init still
-fails closed on the toolchain wasm-Fs write bug — re-spiked
-2026-12-29, still present in Blood 0.0.26). Parity gates are
+Step 3 slices 1-33 (LoginNip07 included via the
+Transport stored-ctx + bounded reverse bridge; web store
+unblocked via JS-host SQLite bypassing the toolchain
+wasm-Fs bug, browser-verified Init+migrate over OPFS;
+no 501s remain). Parity gates are
 checked off (scripts/parity.sh --full PASS, CI green). See
 `docs/TODO.md`.

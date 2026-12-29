@@ -422,10 +422,36 @@ codegen second, CLI rewrite last, web last.
       list/active, export 400, logout clears), web node
       check (Init still 500 fail-closed). No honest 501s
       remain.
-      Remaining web gaps: the toolchain wasm-Fs bug blocks
-      web Init, and delivery-driven dispatch cannot complete
-      a reverse round-trip (signing ops post the Push and
-      fail on web, as with the echo Ask deviation).
+      Slice 33 (2026-12-29): web store unblocked via JS
+      SQLite (the godash approach), bypassing the toolchain
+      wasm-Fs bug for the store. `web/worker.js` gained
+      createJsDb: the official SQLite JS/Wasm build
+      (sqlite3.js/sqlite3.wasm, OPFS VFS — downloaded and
+      OPFS-quota-patched by `blooder lib web` / `prepare`,
+      mirroring godash's asset handling) behind the
+      `host_db_request` JSON protocol plus `host_is_web`.
+      concord-blood gained `concord.store.JsDb` (sql.Db +
+      sql.sqlite.Sqlite over that protocol; weak native stubs
+      in pkg/store/csrc). Nosuta's 220 store-open sites now
+      branch on `store_web_mode()`: web provides JsDb,
+      native keeps sql.sqlite.Open (branching at the sites
+      because the store services are non-shareable and local
+      provides must supply them per call; a shared Db layer
+      cannot hold the bsqlite pool across platforms).
+      A C-shim interposition spike (owning libc
+      write/stdio over host pwrite) fixed Blood SystemFs
+      writes on wasm but bsqlite's file VFS still fails at
+      Open, so it was not productionized. Verified: blooder
+      parity --full, concord-blood tests (JsDb fake-host
+      protocol tests), nosuta blood test 850, native smoke,
+      and a real-Chrome CDP check (Init + migrate +
+      ListAccounts over OPFS through the JS host, in a
+      throwaway harness; node checks still fail closed
+      without JS assets/importScripts). Remaining web gap:
+      delivery-driven dispatch cannot complete a reverse
+      round-trip (signing ops post the Push and fail on
+      web, as with the echo Ask deviation); direct Fs
+      writes from Blood code remain toolchain-broken.
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
