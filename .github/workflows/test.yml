@@ -67,4 +67,8 @@ jobs:
           go-version: "1.26"
       - name: Parity gates (core)
         working-directory: blooder
+        # The installer's default toolchain is newer than the
+        # pinned 0.0.25 and rejects the pin; select it explicitly.
+        env:
+          BLOOD_TOOLCHAIN: "0.0.25"
         run: ./scripts/parity.sh
