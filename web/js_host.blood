@@ -30,7 +30,18 @@ shareable extern service JsHost {
 /// regardless of the port argument, mirroring the
 /// reference webPusher. The port argument still routes ring delivery on the
 /// host side for handler frames.
-pub layer WebTransport: blooder.rpc.Transport needs { JsHost } {
+pub layer WebTransport: blooder.rpc.Transport needs { JsHost, std.tasks.Tasks } {
+    let slot: blooder.rpc.ReverseCtxSlot = blooder.rpc.ReverseCtxSlot.new()
+    defer blooder.rpc.ReverseCtxSlot.close(move slot)
+
+    fn stash_reverse_ctx(move ctx: blooder.rpc.Ctx) {
+        slot.stash(move ctx)
+    }
+
+    fn stored_reverse_ctx() -> Option<blooder.rpc.Ctx> {
+        slot.get()
+    }
+
     fn post(port: i64, move resp: blooder.pb.Response) -> bool {
         let stamp = match resp.kind {
             .Push(_) => 0i64,

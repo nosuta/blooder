@@ -41,13 +41,39 @@ pub struct Poster {
 /// set).
 pub shareable service Transport {
     fn post(port: i64, move resp: blooder.pb.Response) -> bool
+    /// Stores the process-lifetime reverse-call context (the
+    /// supervisor and the web shell stash theirs; every Ctx shares
+    /// the same push_port/reverse_next atomics and inbox sink, so
+    /// the first stash wins). Code that runs deep inside engine
+    /// calls has no per-call Ctx of its own — engine signers are
+    /// the case in point — and reads the stash back through
+    /// stored_reverse_ctx to reverse-call Dart. Test doubles keep
+    /// the defaults (no stash, no stored ctx).
+    fn stash_reverse_ctx(move ctx: Ctx) {
+        let Ctx { push_port, reverse_next, inbox, web: _w } = ctx
+        push_port.release_atomic()
+        reverse_next.release_atomic()
+        inbox.release()
+    }
+    fn stored_reverse_ctx() -> Option<Ctx> { .None }
 }
 
 /// Native transport over the Dart API DL shim: allocate in C, post
 /// the pointer, Dart frees through FreeBytesContainer (allocator
 /// contract, AGENTS.md §2). Port 0 is unregistered: post nothing,
 /// report false.
-pub layer DartTransport: Transport needs { blooder.dart_api.DartApi } {
+pub layer DartTransport: Transport needs { blooder.dart_api.DartApi, std.tasks.Tasks } {
+    let slot: ReverseCtxSlot = ReverseCtxSlot.new()
+    defer ReverseCtxSlot.close(move slot)
+
+    fn stash_reverse_ctx(move ctx: Ctx) {
+        slot.stash(move ctx)
+    }
+
+    fn stored_reverse_ctx() -> Option<Ctx> {
+        slot.get()
+    }
+
     fn post(port: i64, move resp: blooder.pb.Response) -> bool {
         if port == 0i64 {
             return false
@@ -149,6 +175,179 @@ pub struct Ctx {
 /// the next event (they would deadlock the single thread).
 pub fn Ctx.is_web(ctx: Ctx) -> bool {
     ctx.web
+}
+
+/// The Portable half of a stashed Ctx (the inbox Sink cannot live
+/// in a Mutex — linear handles are not Portable, see the file
+/// header — so both halves travel through the slot's channels).
+pub struct ReverseShared {
+    push_port: std.sync.Shared<std.sync.Atomic<i64>>,
+    reverse_next: std.sync.Shared<std.sync.Atomic<i64>>,
+    web: bool = false,
+}
+
+/// Process-lifetime stash for the supervisor's Ctx, held by the
+/// Transport layers (DartTransport/WebTransport) so engine code
+/// without a per-call Ctx can still reverse-call Dart through
+/// stored_reverse_ctx. Every Ctx shares the same atomics and
+/// inbox sink, so the first stash wins (its shared-halves send
+/// lands in the empty slot channels; later stashes fail Full and
+/// release what they were handed). get() takes both halves out,
+/// shares them, and puts the originals back; concurrent getters
+/// poll briefly while a holder has the slot out.
+pub struct ReverseCtxSlot {
+    inbox_ch: std.sync.Channel<std.sync.Sink<CoreMsg>>,
+    shared_ch: std.sync.Channel<ReverseShared>,
+    // Keep-alive sinks: a Channel closes when its last Sink is
+    // released, so the slot holds one per channel for its whole
+    // lifetime (the supervisor's done_ch discipline, AGENTS.md §6).
+    inbox_keep: std.sync.Sink<std.sync.Sink<CoreMsg>>,
+    shared_keep: std.sync.Sink<ReverseShared>,
+    filled: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
+pub fn ReverseCtxSlot.new() -> ReverseCtxSlot {
+    let inbox_ch: std.sync.Channel<std.sync.Sink<CoreMsg>> = std.sync.Channel.new(1u64)
+    let shared_ch: std.sync.Channel<ReverseShared> = std.sync.Channel.new(1u64)
+    ReverseCtxSlot {
+        inbox_keep: inbox_ch.sink(),
+        shared_keep: shared_ch.sink(),
+        inbox_ch: inbox_ch,
+        shared_ch: shared_ch,
+        filled: std.sync.Shared.new_mutex(false),
+    }
+}
+
+pub fn ReverseCtxSlot.close(move s: ReverseCtxSlot) {
+    let ReverseCtxSlot { inbox_ch, shared_ch, inbox_keep, shared_keep, filled } = s
+    inbox_ch.close_drain { move sink => sink.release() }
+    shared_ch.close_drain { move st => {
+        st.push_port.release_atomic()
+        st.reverse_next.release_atomic()
+    } }
+    inbox_keep.release()
+    shared_keep.release()
+    filled.release_mutex()
+}
+
+priv fn release_shared(move st: ReverseShared) {
+    let ReverseShared { push_port, reverse_next, web: _w } = st
+    push_port.release_atomic()
+    reverse_next.release_atomic()
+}
+
+priv fn slot_send_sink(move sink_ch: std.sync.Sink<std.sync.Sink<CoreMsg>>, move item: std.sync.Sink<CoreMsg>, tries: u64) needs { std.tasks.Tasks } {
+    // Bounded-ring send-backs can report Full while a just-taken
+    // item's consumer reservation is still in flight; retry
+    // briefly instead of dropping the slot's only copy.
+    match sink_ch.send(item) {
+        .Ok(()) => sink_ch.release(),
+        .Err(e) => match e {
+            .Full { item } => {
+                if tries == 0u64 {
+                    item.release()
+                    sink_ch.release()
+                } else {
+                    std.tasks.sleep(std.time.Duration { ns: 1000000 }) catch { _ => () }
+                    slot_send_sink(move sink_ch, item, tries - 1u64)
+                }
+            },
+            .Closed { item } => {
+                item.release()
+                sink_ch.release()
+            },
+        },
+    }
+}
+
+pub fn ReverseCtxSlot.stash(s: ReverseCtxSlot, move ctx: Ctx) needs { std.tasks.Tasks } {
+    let Ctx { push_port, reverse_next, inbox, web } = ctx
+    // First stash wins (decided under the flag mutex; channel
+    // Full is only a backstop — bounded rings admit bursts).
+    let already: bool = s.filled.with_mutex { mut f => f }
+    if already {
+        push_port.release_atomic()
+        reverse_next.release_atomic()
+        inbox.release()
+        return
+    }
+    s.filled.with_mutex { mut f => f = true }
+    let shared = ReverseShared { push_port: push_port, reverse_next: reverse_next, web: web }
+    slot_send_shared(s.shared_ch.sink(), shared, 1000u64)
+    slot_send_sink(s.inbox_ch.sink(), inbox, 1000u64)
+}
+
+pub fn ReverseCtxSlot.get(s: ReverseCtxSlot) -> Option<Ctx> needs { std.tasks.Tasks } {
+    let filled: bool = s.filled.with_mutex { mut f => f }
+    if !filled {
+        return .None
+    }
+    // Take the shared half out first (empty until the first
+    // stash), then the sink; share both and put the originals
+    // back. Concurrent getters briefly find the slot empty (the
+    // holder only shares and re-sends), so poll before giving up.
+    let taken_shared: Option<ReverseShared> = loop (n: u64 = 0u64) {
+        match s.shared_ch.recv_timeout(1000000u64) {
+            .Ok(st) => break .Some(st),
+            .Err(_) => {
+                if n >= 100u64 {
+                    break .None
+                }
+            }
+        }
+        continue(n + 1u64)
+    }
+    let st: ReverseShared = match taken_shared {
+        .Some(st) => st,
+        .None => return .None,
+    }
+    let taken_sink: Option<std.sync.Sink<CoreMsg>> = loop (n: u64 = 0u64) {
+        match s.inbox_ch.recv_timeout(1000000u64) {
+            .Ok(sink) => break .Some(sink),
+            .Err(_) => {
+                if n >= 100u64 {
+                    break .None
+                }
+            }
+        }
+        continue(n + 1u64)
+    }
+    match taken_sink {
+        .Some(sink) => {
+            let shared_sink = sink.share()
+            slot_send_sink(s.inbox_ch.sink(), sink, 1000u64)
+            let pp: std.sync.Shared<std.sync.Atomic<i64>> = st.push_port.share()
+            let rn: std.sync.Shared<std.sync.Atomic<i64>> = st.reverse_next.share()
+            let web: bool = st.web
+            slot_send_shared(s.shared_ch.sink(), st, 1000u64)
+            .Some(Ctx { push_port: pp, reverse_next: rn, inbox: shared_sink, web: web })
+        },
+        .None => {
+            slot_send_shared(s.shared_ch.sink(), st, 1000u64)
+            .None
+        },
+    }
+}
+
+priv fn slot_send_shared(move sink: std.sync.Sink<ReverseShared>, move item: ReverseShared, tries: u64) needs { std.tasks.Tasks } {
+    match sink.send(item) {
+        .Ok(()) => sink.release(),
+        .Err(e) => match e {
+            .Full { item } => {
+                if tries == 0u64 {
+                    release_shared(item)
+                    sink.release()
+                } else {
+                    std.tasks.sleep(std.time.Duration { ns: 1000000 }) catch { _ => () }
+                    slot_send_shared(move sink, item, tries - 1u64)
+                }
+            },
+            .Closed { item } => {
+                release_shared(item)
+                sink.release()
+            },
+        },
+    }
 }
 
 /// Error returned by generated unary handlers (Phase 3 dispatchers
@@ -489,6 +688,45 @@ pub fn reverse_call(ctx: Ctx, src: std.tasks.CancelSource, move p: blooder.pb.Pu
     result
 }
 
+/// reverse_call with a caller-side deadline: a sleeper task
+/// cancels a fresh CancelSource after timeout_ns, so engine code
+/// driving reverse calls through a stored Ctx (no per-call cancel
+/// lineage) still fails honestly when Dart never answers — e.g.
+/// a NIP-07 signer reverse service with no handler registered
+/// natively. timeout_ns == 0 waits without a deadline.
+pub fn reverse_call_bounded(ctx: Ctx, move p: blooder.pb.Push, timeout_ns: u64) -> Option<Vec<u8>> needs { Transport, std.tasks.Tasks } {
+    let src = std.tasks.CancelSource.new()
+    if timeout_ns == 0u64 {
+        let reply = reverse_call(ctx, src, move p)
+        src.close()
+        return reply
+    }
+    let done = std.sync.Shared.new_atomic(0i64)
+    let result: Option<Vec<u8>> = scope {
+        let sleeper = fork {
+            loop (n: u64 = 0u64) {
+                std.tasks.sleep(std.time.Duration { ns: 250000000 }) catch { _ => () }
+                let finished: i64 = done.with { a => a.fetch_add(0i64, std.sync.Ordering.Relaxed) }
+                if finished == 1i64 {
+                    break
+                }
+                if (n + 1u64) * 250000000u64 >= timeout_ns {
+                    src.cancel()
+                    break
+                }
+                continue(n + 1u64)
+            }
+        }
+        let reply = reverse_call(ctx, src, move p)
+        let _marked: i64 = done.with { a => a.fetch_add(1i64, std.sync.Ordering.Relaxed) }
+        std.tasks.Task.join_ok(move sleeper)
+        reply
+    }
+    src.close()
+    done.release_atomic()
+    result
+}
+
 priv fn inbox_send(inbox: std.sync.Sink<CoreMsg>, move msg: CoreMsg) {
     match inbox.send(msg) {
         .Ok(()) => {}
@@ -803,6 +1041,15 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
         inbox: inbox_ch.sink(),
         web: false,
     }
+    // Stash a share of the process-lifetime ctx so engine code
+    // without a per-call Ctx (signers) can reverse-call Dart
+    // through Transport.stored_reverse_ctx.
+    Transport.stash_reverse_ctx(Ctx {
+        push_port: ctx.push_port.share(),
+        reverse_next: ctx.reverse_next.share(),
+        inbox: ctx.inbox.share(),
+        web: false,
+    })
     // Created outside the scope: the watcher fork borrows done_ch,
     // so it can only be released after the scope (which joins the
     // watcher) has exited.
@@ -1293,4 +1540,65 @@ test "rpc: bg registry dedupes by key and drops by id" {
     let reg2 = bg_drop_key(reg.clone(), -1i64)
     assert !bg_has(reg2.clone(), "a".clone())
     assert bg_has(reg2.clone(), "b".clone())
+}
+
+test "rpc: Transport stored reverse ctx (first stash wins, bounded call fails fast on port 0)" {
+    provide { DartTransport, blooder.dart_api.DartApi, std.tasks.PoolTasks } {
+        match Transport.stored_reverse_ctx() {
+            .Some(early) => {
+                let Ctx { push_port: epp, reverse_next: ern, inbox: eib, web: _ew } = early
+                epp.release_atomic()
+                ern.release_atomic()
+                eib.release()
+                assert false
+            },
+            .None => {}
+        }
+        let push_port = std.sync.Shared.new_atomic(0i64)
+        let dummy_ch: std.sync.Channel<CoreMsg> = std.sync.Channel.unbounded()
+        let ctx = Ctx {
+            push_port: push_port.share(),
+            reverse_next: std.sync.Shared.new_atomic(0i64),
+            inbox: dummy_ch.sink(),
+            web: false,
+        }
+        Transport.stash_reverse_ctx(ctx)
+        match Transport.stored_reverse_ctx() {
+            .Some(stored) => {
+                assert !stored.is_web()
+                assert atomic_get(stored.push_port) == 0i64
+                // Port 0 is unregistered: the bounded call posts
+                // nowhere and reports failure instead of blocking.
+                match reverse_call_bounded(stored, blooder.pb.Push { type_: "test.reverse", payload: bytes_of("q"), reverse_port: 0 }, 5000000000u64) {
+                    .Some(_) => assert false,
+                    .None => {}
+                }
+                let Ctx { push_port: pp, reverse_next: rn, inbox, web: _w } = stored
+                pp.release_atomic()
+                rn.release_atomic()
+                inbox.release()
+            },
+            .None => assert false,
+        }
+        // Second stash is ignored (first wins): web flag stays false.
+        let ctx2 = Ctx {
+            push_port: push_port.share(),
+            reverse_next: std.sync.Shared.new_atomic(0i64),
+            inbox: dummy_ch.sink(),
+            web: true,
+        }
+        Transport.stash_reverse_ctx(ctx2)
+        match Transport.stored_reverse_ctx() {
+            .Some(stored2) => {
+                assert !stored2.is_web()
+                let Ctx { push_port: pp2, reverse_next: rn2, inbox: ib2, web: _w2 } = stored2
+                pp2.release_atomic()
+                rn2.release_atomic()
+                ib2.release()
+            },
+            .None => assert false,
+        }
+        dummy_ch.close_drain { move msg => release_msg(msg) }
+        push_port.release_atomic()
+    }
 }

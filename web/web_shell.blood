@@ -127,6 +127,16 @@ pub fn web_deliver(raw: u64, data: [u8]) -> u64 needs { blooder.rpc.Handler, blo
         inbox: inbox_ch.sink(),
         web: true,
     }
+    // Stash a share so engine signers can reach the reverse path
+    // through Transport.stored_reverse_ctx (web reverse calls
+    // still fail honestly: reverse_call short-circuits on
+    // Ctx.web after posting the Push).
+    blooder.rpc.Transport.stash_reverse_ctx(blooder.rpc.Ctx {
+        push_port: ctx.push_port.share(),
+        reverse_next: ctx.reverse_next.share(),
+        inbox: ctx.inbox.share(),
+        web: true,
+    })
     let plan = blooder.rpc.handle_job(state.core, state.push_port, data, blooder.rpc.Poster { port: req_port, sink: .None })
 
     match plan.cancel_target {

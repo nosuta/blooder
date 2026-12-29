@@ -155,3 +155,26 @@ func TestWiringRequiresHotSymbolInPackageBlood(t *testing.T) {
 		t.Fatalf("expected missing-symbol error mentioning CalcService_Add, got %v", err)
 	}
 }
+
+func TestWiringProvidesReverseSignerLayerWhenPresent(t *testing.T) {
+	root := writeFixtureProject(t)
+	if err := os.MkdirAll(filepath.Join(root, "rpc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "rpc", "nip07.blood")
+	if err := os.WriteFile(path, []byte("namespace blooderapp.rpc\n\npub layer Nip07ReverseSigner: nostr.ReverseSigner needs { blooder.rpc.Transport, std.tasks.Tasks } {\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(root); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for _, rel := range []string{"main.blood", "main_js.blood"} {
+		content, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(content), "blooderapp.rpc.Nip07ReverseSigner") {
+			t.Errorf("%s missing the reverse signer layer:\n%s", rel, content)
+		}
+	}
+}

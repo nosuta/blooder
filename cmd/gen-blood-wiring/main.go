@@ -48,6 +48,7 @@ type project struct {
 	hot            []hotInfo
 	packageBlood   string // raw package.blood content
 	hasBackgroundLoop bool // rpc/entrypoint.blood implements BackgroundLoop
+	reverseSignerLayer string // rpc/*.blood layer implementing nostr.ReverseSigner, "" if none
 }
 
 func main() {
@@ -95,6 +96,7 @@ var (
 	handlerServiceRe = regexp.MustCompile(`pub (?:shareable )?service (\w+Handler)\s*\{`)
 	dispatchFnRe     = regexp.MustCompile(`pub fn (dispatch_\w+)\(`)
 	streamingPathRe  = regexp.MustCompile(`// blooder:streaming-path (\S+)`)
+	reverseSignerRe  = regexp.MustCompile(`layer\s+(\w+):\s*nostr\.ReverseSigner\b`)
 	hotExportRe      = regexp.MustCompile(`// blooder:hot-export (\S+) (\S+) (\S+)`)
 	packageNameRe    = regexp.MustCompile(`name:\s*"([^"]+)"`)
 )
@@ -115,6 +117,23 @@ func scanProject(root string) (*project, error) {
 
 	if ep, err := os.ReadFile(filepath.Join(root, "rpc", "entrypoint.blood")); err == nil {
 		p.hasBackgroundLoop = strings.Contains(string(ep), "BackgroundLoop")
+	}
+
+	// Host NIP-07 bridge: an app layer implementing
+	// nostr.ReverseSigner (in rpc/) is wired into both entry
+	// provide blocks; without one the service default
+	// (ReverseSignerUnavailable) serves engine signers.
+	rpcFiles, _ := filepath.Glob(filepath.Join(root, "rpc", "*.blood"))
+	sort.Strings(rpcFiles)
+	for _, path := range rpcFiles {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if m := reverseSignerRe.FindSubmatch(content); m != nil {
+			p.reverseSignerLayer = string(m[1])
+			break
+		}
 	}
 
 	pbDir := filepath.Join(root, "pb")
@@ -311,6 +330,9 @@ pub fn free_bytes_container(payload: Option<std.ffi.Ptr<blooder.BytesContainer>>
 			provides = append(provides, fmt.Sprintf("%s.rpc.%s", p.appName, s.ServerLayer))
 		}
 	}
+	if p.reverseSignerLayer != "" {
+		provides = append(provides, fmt.Sprintf("%s.rpc.%s", p.appName, p.reverseSignerLayer))
+	}
 	b.WriteString(`/// Shim-internal: runs on the single core thread for the process
 /// lifetime (blooder AGENTS.md §6). Dart never resolves this symbol.
 @export("RunCore")
@@ -393,6 +415,9 @@ func (p *project) renderMainJs() string {
 		"blooder.dart_api.Shim",
 	)
 	provides = append(provides, p.serverLayers()...)
+	if p.reverseSignerLayer != "" {
+		provides = append(provides, fmt.Sprintf("%s.rpc.%s", p.appName, p.reverseSignerLayer))
+	}
 	provideList := strings.Join(provides, ", ")
 	var quoted []string
 	for _, path := range p.streamingPaths {
