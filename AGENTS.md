@@ -310,5 +310,12 @@ keyword-method escaping (`Move` → `move_`) and the reverse-caller
 `needs`/`fails` ordering fix; concord-blood's `client` facade has
 landed. nosuta pb is regenerated for all 19 protos with 501 stub
 layers for the 15 unported services (native smoke + web node
-check + `flutter analyze` + parity all pass); the per-service
-handler ports against `concord.client` remain. See `docs/TODO.md`.
+check + `flutter analyze` + parity all pass). The per-service
+handler ports against `concord.client` then landed in nosuta
+Step 3 slices 1-32 (LoginNip07 included via the
+Transport stored-ctx + bounded reverse bridge; no 501s
+remain; web Init still
+fails closed on the toolchain wasm-Fs write bug — re-spiked
+2026-12-29, still present in Blood 0.0.26). Parity gates are
+checked off (scripts/parity.sh --full PASS, CI green). See
+`docs/TODO.md`.

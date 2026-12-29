@@ -215,6 +215,20 @@ codegen second, CLI rewrite last, web last.
       fails after create+stat with no further syscalls), so
       web Init still fails closed until a toolchain fix. The
       host side needs no further change when that lands.
+      Update (0.0.26 spike, 2026-12-29): Blood 0.0.26 (installed
+      alongside the 0.0.25 pin) does not fix it. Re-spiked with a
+      minimal wasm probe against worker.js's traced FS env:
+      the native control passes (write+read rc=3), but on wasm
+      Fs.write_text returns ok while the file stays 0B and no
+      write/pwrite import is ever called (the module imports no
+      `write` at all — libc write is a runtime-internal stub on
+      wasm32-unknown-unknown); Fs.write_all fails before any host
+      write syscall; sql.sqlite Open fails the same way. The
+      host env implements write/pwrite correctly (smoke unit
+      checks), so the blocker is still toolchain-side. A pin
+      bump to 0.0.26 is a separate migration (silent pattern
+      change, `var`/`let mut` removals, stricter provide wiring)
+      and would not by itself unblock web Init.
 
 ## Phase 6 — CLI rewrite (last)
 
@@ -374,14 +388,50 @@ codegen second, CLI rewrite last, web last.
       one OPFS image; spike-verified that Blood 0.0.25 wasm
       Fs writes/sqlite Open are broken toolchain-side, so
       web Init still fails closed — host side is ready).
-      Remaining honest 501s: LoginNip07 (deferred by
-      decision until the web reverse round-trip exists).
+      Slices 27-31 (2026-12-29, concord-blood + nosuta call
+      sites): rekey/refound adoption hardening (Go rekey_read
+      suite ported, live second-walk adoption test + fixes,
+      offline rotate-key gates), CLI invite refresh/prune
+      landed concord-side (call dropped per Phase 7 decision),
+      and sync-entry catch-up (Sync/SyncState/SyncChannel
+      adopt missed refoundings at entry; nosuta call sites
+      updated, no behavior change).
+      Slice 32 (2026-12-29): LoginNip07 real — the last 501.
+      Blooder gained Transport.stored_reverse_ctx (the
+      supervisor and web shell stash a share of the
+      process-lifetime Ctx into the Transport layers'
+      ReverseCtxSlot — channel pair + keep-alive sinks,
+      first stash wins) and reverse_call_bounded (fresh
+      CancelSource cancelled by a sleeper at the timeout, so
+      a missing Dart handler fails the op instead of hanging
+      the handler task; native registers no Nip07 signer).
+      nostr-blood gained the nostr.ReverseSigner service
+      (Unavailable default layer) and the KeySigner.Reverse
+      variant (Go nip07Keyer semantics: signable JSON out,
+      signed fields installed only after pubkey match +
+      ID/signature verification, empty-reply checks);
+      concord-blood took the needs ripple (777 tests).
+      Nosuta: Nip07ReverseSigner bridge layer
+      (rpc/nip07.blood; gen-blood-wiring now detects a
+      nostr.ReverseSigner layer in rpc/ and provides it in
+      both mains), the externals blob (sorted JSON hexes,
+      Go-shaped) with open/login/remove wiring, and
+      AccountEngine list/delete/logout 3-tuples carrying
+      external_accounts. Verified: blooder parity --full
+      PASS, nosuta blood test 847, native smoke (LoginNip07,
+      list/active, export 400, logout clears), web node
+      check (Init still 500 fail-closed). No honest 501s
+      remain.
+      Remaining web gaps: the toolchain wasm-Fs bug blocks
+      web Init, and delivery-driven dispatch cannot complete
+      a reverse round-trip (signing ops post the Push and
+      fail on web, as with the echo Ask deviation).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
       (OPFS store, NIP-07 reverse). Note the generator registers
       all 4 streaming paths (incl. Discover, which Go did not).)
-- [ ] Parity gates vs blooder: wire vectors, ring-layout JSON checks
+- [x] Parity gates vs blooder: wire vectors, ring-layout JSON checks
       (Go+Blood+Dart three-way), benchmark numbers, `flutter analyze`
       clean, web worker protocol tests ported.
       (Step 0 done 2026-12-28: `scripts/parity.sh` core+full PASS
@@ -399,6 +449,12 @@ codegen second, CLI rewrite last, web last.
       newer default refuses the pin), and wasmwrap/clang
       delegates -print-targets probes to the wasi clang
       (CI's Apple clang omits wasm32 from its target list).
+      Re-verified 2026-12-29: `scripts/parity.sh --full` PASS
+      locally (bench rerun in class: envelope p50 34µs) and
+      `flutter analyze` clean in nosuta; the three-way wire
+      vectors are the pb MarshalVT goldens in `blood test`, the
+      ring JSON is cmp'd in parity, and the web protocol tests
+      are `tool/web_smoke.mjs`.)
 - [ ] Tag/release flow mirrors blooder (pubspec version = tag; Blood
       package tagged in lockstep; never move a published tag).
 
