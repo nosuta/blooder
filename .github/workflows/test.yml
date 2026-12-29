@@ -50,9 +50,12 @@ jobs:
           blood toolchain install 0.0.25
       - name: Install wasi-sdk (wasm worker builds)
         run: |
+          set -o pipefail
           mkdir -p "$HOME/.local"
           curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-arm64-macos.tar.gz \
             | tar xz -C "$HOME/.local"
+          ls "$HOME/.local/wasi-sdk-35.0-arm64-macos/bin" | head -5
+          test -x "$HOME/.local/wasi-sdk-35.0-arm64-macos/bin/clang"
           cat > "$HOME/.local/wasi-sdk-env.sh" <<EOF
           export WASI_SDK="\$HOME/.local/wasi-sdk-35.0-arm64-macos"
           export BLOOD_WASM_LD="\$WASI_SDK/bin/wasm-ld"

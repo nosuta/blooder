@@ -5,6 +5,14 @@
 # freestanding symbols that Blood's runtime provides.
 WASI_SDK="${WASI_SDK:-$HOME/.local/wasi-sdk-35.0-arm64-macos}"
 WASI_CLANG="$WASI_SDK/bin/clang"
+if [ ! -x "$WASI_CLANG" ]; then
+  for cand in "$HOME"/.local/wasi-sdk-*/bin/clang; do
+    if [ -x "$cand" ]; then
+      WASI_CLANG="$cand"
+      break
+    fi
+  done
+fi
 is_wasm=0
 for a in "$@"; do
   case "$a" in *wasm32*) is_wasm=1 ;; esac
