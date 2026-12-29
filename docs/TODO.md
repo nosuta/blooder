@@ -351,9 +351,11 @@ codegen second, CLI rewrite last, web last.
       Slice 24: Channel writers ledger real — concord-blood
       first (client/writers.blood restrict/stop/open/read +
       build_chat_rumor writer sealing), then nosuta wiring
-      (restrict/open/stop/list). Fan-out deliveries to all
-      members stay backfill-deferred (restrict delivers to
-      the owner only, as in Go).
+      (restrict/open/stop/list).
+      Slice 25: writers fan-out in concord-blood backfill
+      (per-recipient certificates minted with the held
+      certifier, secret+cert delivered over the access
+      plane; nosuta BackfillAccess routes here unchanged).
       Remaining honest 501s: LoginNip07 (deferred by
       decision until the web reverse round-trip exists).
       Remaining Step 3: per-service handler
