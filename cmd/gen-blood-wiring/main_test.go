@@ -77,6 +77,7 @@ func TestWiringGeneratesMainHandlerAndEntrypoint(t *testing.T) {
 		`@export("RunCore")`,
 		"blooderapp.rpc.AppHandlerLive",
 		"blooderapp.rpc.EntryPointLive",
+		"blooder.rpc.NoopBackgroundLoop",
 		"blooderapp.rpc.EchoServer",
 		"blooderapp.rpc.CalcServer",
 		`blooder.rpc.run_supervisor_with(["/pb.EchoService/ServerStream"])`,
@@ -120,7 +121,7 @@ func TestWiringGeneratesMainHandlerAndEntrypoint(t *testing.T) {
 			t.Errorf("main_js.blood missing %q:\n%s", want, mainJs)
 		}
 	}
-	if strings.Contains(string(mainJs), "DartTransport") || strings.Contains(string(mainJs), "blooder.dart_api") {
+	if strings.Contains(string(mainJs), "DartTransport") {
 		t.Errorf("main_js.blood must not reference the native transport:\n%s", mainJs)
 	}
 	entry, _ := os.ReadFile(filepath.Join(root, "rpc", "entrypoint.blood"))

@@ -118,6 +118,21 @@ without new evidence:
   - The slow-RPC watchdog scan runs on job-queue timeout (5s), no extra
     thread or `Tick` export needed.
   - `RunCore` is shim-internal; Dart never resolves it.
+  - Background loops (added for Sync.Run-class live loops): the one
+    sanctioned detour around "no detached spawn" is supervisor-owned —
+    a handler calls `blooder.rpc.spawn_background(key, payload)`
+    (a plain fn over the Shim extern, not a service: a shareable
+    cross-package service need trips `unsigned_dep` in layer
+    headers), which enqueues a kind=2 shim job; the supervisor forks
+    a loop task running the app's `BackgroundLoop.run(key, payload)`
+    (deduped by key) into its never-exiting scope and joins it when
+    the loop returns (completion rides the done channel under
+    negative synthetic ids, so no envelope Done posts). Loops stop
+    by app-side flags, never by supervisor timer. On web there is
+    no supervisor and the shim symbol is host-stubbed: spawn is
+    inert. Generated wiring provides `NoopBackgroundLoop` unless
+    the app entry point implements `BackgroundLoop`, and the Shim
+    extern on web too (for `spawn_background` callers).
 - Concurrency mirrors the previous goroutine model from the supervisor:
   handling one job never blocks jobs behind it (handlers are forks), so
   long-lived streams cannot starve unary calls. The enqueue path is a

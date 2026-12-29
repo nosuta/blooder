@@ -61,7 +61,7 @@ pub fn calc_add(req: Option<std.ffi.Ptr<u8>>, resp: Option<std.ffi.MutPtr<u8>>) 
 /// lifetime (AGENTS.md §6). Dart never resolves this symbol.
 @export("RunCore")
 pub fn run_core() {
-    provide { blooder.dart_api.DartApi, blooder.dart_api.Shim, blooder.rpc.DartTransport, std.tasks.PoolTasks, std.sys.Host, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint } {
+    provide { blooder.dart_api.DartApi, blooder.dart_api.Shim, blooder.rpc.DartTransport, std.tasks.PoolTasks, std.sys.Host, blooder.rpc.EchoHandlerLive, blooder.rpc.NoopEntryPoint, blooder.rpc.NoopBackgroundLoop } {
         blooder.rpc.run_supervisor()
     }
 }

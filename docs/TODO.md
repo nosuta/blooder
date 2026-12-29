@@ -337,12 +337,21 @@ codegen second, CLI rewrite last, web last.
       Slice 22: Message ThreadReplies + RawEvent real
       (thread scan composed over query_scopes cached-rumor
       rows with delete/expiry filtering; RawEvent via the
-      store RumorLookup index). Remaining honest 501s:
-      LoginNip07 (reverse signer + web decision), Sync
-      Run/Stop (needs a persistent-Pool loop design: Dart
-      awaits Run expecting immediacy, so no blocking
-      handler loop; see nosuta inventory slice 22 note),
-      Channel writers ledger (upstream-blocked).
+      store RumorLookup index).
+      Slice 23: Sync Run/Stop real — blooder gained
+      supervisor-owned background loops (kind=2 spawn jobs
+      via Blooder_EnqueueSpawn, key-deduped supervisor forks
+      running the app's BackgroundLoop.run, negative-id done
+      joins; spawn is a plain fn over the Shim extern, not a
+      service — shareable cross-package needs trip
+      unsigned_dep in layer headers). Nosuta's loop owns a
+      persistent Session+Pool, polls run_poll, publishes to
+      the bus, stops on EngineState flags. Local accounts
+      only (no author key for bunker/external).
+      Remaining honest 501s: LoginNip07 (deferred by
+      decision until the web reverse round-trip exists),
+      Channel writers ledger (upstream concord-blood slice
+      first, by decision).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions

@@ -182,6 +182,151 @@ pub layer NoopEntryPoint: EntryPoint {
     }
 }
 
+/// Spawn wire encoding for kind=2 queue jobs: varint key
+/// length, key bytes, then the payload verbatim.
+priv fn encode_spawn(key: str, payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = key.len()
+    while n >= 128u64 {
+        out.push((n % 128u64).to_u8() + 128u8)
+        n /= 128u64
+    }
+    out.push(n.to_u8())
+    let key_bytes: [u8] = key.clone()
+    out.push_bytes(key_bytes)
+    out.push_bytes(payload.clone())
+    out
+}
+
+/// Decodes a spawn job into (key, payload); None on malformed
+/// input (the supervisor ignores such jobs).
+priv fn decode_spawn(data: [u8]) -> Option<(str, Vec<u8>)> {
+    let key_len = 0u64
+    let shift = 0u64
+    let i = 0u64
+    let done = false
+    while i < data.len() && !done {
+        let b = data[i]
+        key_len += (b % 128u8).to_u64() << shift
+        shift += 7u64
+        i += 1u64
+        if b < 128u8 {
+            done = true
+        }
+        if shift > 63u64 {
+            return .None
+        }
+    }
+    if !done || key_len > data.len() - i {
+        return .None
+    }
+    let key_bytes: Vec<u8> = []
+    let ki = i
+    while ki < i + key_len {
+        key_bytes.push(data[ki])
+        ki += 1u64
+    }
+    let key: str = try { std.text.from_utf8(key_bytes.clone())? } catch {
+        _ => return .None
+    }
+    let payload: Vec<u8> = []
+    let j = i + key_len
+    while j < data.len() {
+        payload.push(data[j])
+        j += 1u64
+    }
+    .Some((key.clone(), payload.clone()))
+}
+
+/// Spawn facility for long-lived background loops (an app's
+/// Sync.Run, say): a handler asks the supervisor to fork a
+/// loop task running the app's BackgroundLoop.run under the
+/// given key; the supervisor dedupes by key (a second spawn
+/// of a running key is ignored) and joins the task when the
+/// loop returns. Spawns travel as kind=2 shim queue jobs, so
+/// they wake the supervisor exactly like requests. Loops
+/// stop by their own app-side flags — the supervisor never
+/// cancels them on a timer. Completion rides the done
+/// channel under negative synthetic ids, so no envelope Done
+/// is ever posted for a loop. There is no supervisor on web
+/// (delivery-driven dispatch): the shim symbol is
+/// host-stubbed there and spawn is inert.
+pub fn spawn_background(key: str, payload: Vec<u8>) -> () needs { blooder.dart_api.Shim } {
+    blooder.dart_api.Shim.enqueue_spawn(encode_spawn(key.clone(), payload.clone()))
+}
+
+/// The loop body the supervisor forks per spawn (app-provided
+/// via its entry-point layer; NoopBackgroundLoop is the
+/// default when an app declares none).
+pub shareable service BackgroundLoop {
+    fn run(key: str, payload: Vec<u8>) -> ()
+}
+
+pub layer NoopBackgroundLoop: BackgroundLoop {
+    fn run(_key: str, _payload: Vec<u8>) -> () {}
+}
+
+/// One background loop invocation, transferred supervisor ->
+/// loop task through a Channel (fork jobs cannot
+/// move-capture, mirroring HandlerInput).
+pub struct BgInput {
+    id: i64 = 0,
+    key: str = "",
+    payload: Vec<u8> = [],
+    done_sink: Option<std.sync.Sink<i64>> = .None,
+}
+
+priv fn release_bg_input(move input: BgInput) {
+    let BgInput { done_sink, .. } = input
+    match done_sink {
+        .Some(ds) => ds.release(),
+        .None => {}
+    }
+}
+
+priv fn send_bg_input(sink: std.sync.Sink<BgInput>, move input: BgInput) {
+    match sink.send(input) {
+        .Ok(()) => {}
+        .Err(e) => match e {
+            .Full { item } => release_bg_input(item),
+            .Closed { item } => release_bg_input(item),
+        },
+    }
+}
+
+/// Runs one background loop in its forked task, then signals
+/// completion on the done channel under its negative id.
+priv fn run_bg_task(move input: BgInput) needs { BackgroundLoop } {
+    let BgInput { id, key, payload, done_sink } = input
+    BackgroundLoop.run(key.clone(), payload.clone())
+    match done_sink {
+        .Some(ds) => {
+            let _ = ds.send(id)
+            ds.release()
+        }
+        .None => {}
+    }
+}
+
+priv fn bg_has(registry: Vec<(i64, str)>, key: str) -> bool {
+    for pair in registry.clone() {
+        if pair.1 == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bg_drop_key(move v: Vec<(i64, str)>, id: i64) -> Vec<(i64, str)> {
+    let kept: Vec<(i64, str)> = []
+    for pair in move v {
+        if pair.0 != id {
+            kept.push(pair)
+        }
+    }
+    kept
+}
+
 @derive(Eq)
 pub enum JobOutcome {
     DoneNow,
@@ -630,7 +775,7 @@ priv fn run_handler(ctx: Ctx, move input: HandlerInput) needs { Handler, Transpo
 /// (5s timeout doubles as the watchdog/deadline tick) and never
 /// returns on success paths — it runs for the process lifetime
 /// inside RunCore's scope, which keeps handler scopes alive.
-pub fn run_supervisor() needs { Handler, EntryPoint, Transport, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+pub fn run_supervisor() needs { Handler, EntryPoint, Transport, BackgroundLoop, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
     run_supervisor_inner([])
 }
 
@@ -638,11 +783,11 @@ pub fn run_supervisor() needs { Handler, EntryPoint, Transport, blooder.dart_api
 /// registers the app's server-streaming paths so the watchdog scan
 /// exempts them from the unary deadline. The app's EntryPoint layer
 /// is provided alongside Handler by the wiring's RunCore.
-pub fn run_supervisor_with(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, Transport, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+pub fn run_supervisor_with(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, Transport, BackgroundLoop, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
     run_supervisor_inner(move streaming_paths)
 }
 
-priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, Transport, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
+priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, EntryPoint, Transport, BackgroundLoop, blooder.dart_api.Shim, std.tasks.Tasks, std.sys.Stdio } {
     let core = std.sync.Shared.new_mutex(CoreState.new())
     for path in move streaming_paths {
         register_streaming_path(core, path)
@@ -665,6 +810,10 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
     // Keep-alive sink: a Channel closes when its last Sink is
     // released, which would lose every later completion signal.
     let done_keep = done_ch.sink()
+    // Background-loop task inputs (spawns arrive as kind=2
+    // queue jobs; see Background).
+    let bg_input_ch: std.sync.Channel<BgInput> = std.sync.Channel.unbounded()
+    let bg_input_sink = bg_input_ch.sink()
     scope {
         // Completion forwarder: handler finishes are signaled on
         // done_ch, but the supervisor blocks in the C job queue, so a
@@ -686,6 +835,9 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
         let cancels: Vec<(i64, std.tasks.CancelSource)> = []
         let pending: Vec<(i64, std.sync.Sink<Vec<u8>>)> = []
         let tasks: Vec<(i64, std.tasks.Task<(), std.tasks.NoError>)> = []
+        let bg_tasks: Vec<(i64, std.tasks.Task<(), std.tasks.NoError>)> = []
+        let bg_keys: Vec<(i64, str)> = []
+        let bg_seq = 0i64
         loop (iter: u64 = 0u64) {
             let rec = blooder.dart_api.Shim.job_peek(5000i64)
             let job_port = rec.port
@@ -703,8 +855,13 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
                     .Err(_) => break,
                 }
             }
-
-            if rec.has == 1u8 && rec.kind == 1u8 {
+            if rec.has == 1u8 && rec.kind == 1u8 && job_port < 0i64 {
+                // Background-loop completion (negative synthetic
+                // id): join and forget; no Done is posted.
+                blooder.dart_api.Shim.job_pop()
+                bg_tasks = extract_join(bg_tasks, job_port)
+                bg_keys = bg_drop_key(bg_keys, job_port)
+            } else if rec.has == 1u8 && rec.kind == 1u8 {
                 // Handler completion (forwarded by the watcher task):
                 // join the task, unregister, post Done.
                 blooder.dart_api.Shim.job_pop()
@@ -712,6 +869,38 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
                 cancels = extract_release_src(cancels, job_port)
                 unregister(core, job_port)
                 emit_to(job_port, done_response())
+            } else if rec.has == 1u8 && rec.kind == 2u8 {
+                // Background-loop spawn: fork the loop task
+                // unless the key is already running (a second
+                // spawn of a live key is ignored, mirroring
+                // Go's idempotent Run).
+                let buf: Vec<u8> = Vec.filled(rec.len, 0u8)
+                let _ = blooder.dart_api.Shim.job_copy(mut buf.view_of_mut())
+                blooder.dart_api.Shim.job_pop()
+                match decode_spawn(buf.view_of()) {
+                    .Some((key, payload)) => {
+                        if !bg_has(bg_keys.clone(), key.clone()) {
+                            bg_seq += 1i64
+                            let bg_id = -bg_seq
+                            let input = BgInput {
+                                id: bg_id,
+                                key: key.clone(),
+                                payload: payload.clone(),
+                                done_sink: Option.Some(done_ch.sink()),
+                            }
+                            let task = fork {
+                                match bg_input_ch.recv_timeout(3600000000000u64) {
+                                    .Ok(inp) => run_bg_task(inp),
+                                    .Err(_) => {}
+                                }
+                            }
+                            bg_tasks.push((bg_id, task))
+                            bg_keys.push((bg_id, key.clone()))
+                            send_bg_input(bg_input_sink, input)
+                        }
+                    },
+                    .None => {}
+                }
             } else if rec.has == 1u8 {
                 let buf: Vec<u8> = Vec.filled(rec.len, 0u8)
                 let _ = blooder.dart_api.Shim.job_copy(mut buf.view_of_mut())
@@ -807,6 +996,9 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
         for pair in move tasks {
             std.tasks.Task.cancel(move pair.1)
         }
+        for pair in move bg_tasks {
+            std.tasks.Task.cancel(move pair.1)
+        }
         for pair in move cancels {
             pair.1.close()
         }
@@ -824,6 +1016,8 @@ priv fn run_supervisor_inner(move streaming_paths: Vec<str>) needs { Handler, En
     inbox_ch.close_drain { move msg => release_msg(msg) }
     input_sink.release()
     input_ch.close_drain { move inp => drop_input(inp) }
+    bg_input_sink.release()
+    bg_input_ch.close_drain { move inp => release_bg_input(inp) }
     core.release_mutex()
     push_port.release_atomic()
     reverse_next.release_atomic()
@@ -1058,4 +1252,45 @@ test "rpc: EchoHandlerLive serves Ping through the Handler service" {
         resp_ch.release()
         push_port.release_atomic()
     }
+}
+
+test "rpc: spawn encoding round-trips key and payload" {
+    let enc = encode_spawn("sync:aa:bb".clone(), bytes_of("payload"))
+    match decode_spawn(enc.view_of()) {
+        .Some((key, payload)) => {
+            assert key == "sync:aa:bb"
+            assert payload == bytes_of("payload")
+        },
+        .None => assert false,
+    }
+    match decode_spawn(bytes_of("")) {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    let long_key = "k".clone()
+    let i = 0u64
+    while i < 200u64 {
+        long_key.push("x".clone())
+        i += 1u64
+    }
+    let enc2 = encode_spawn(long_key.clone(), [])
+    match decode_spawn(enc2.view_of()) {
+        .Some((key2, payload2)) => {
+            assert key2 == long_key.clone()
+            assert payload2.len() == 0u64
+        },
+        .None => assert false,
+    }
+}
+
+test "rpc: bg registry dedupes by key and drops by id" {
+    let reg: Vec<(i64, str)> = []
+    reg.push((-1i64, "a".clone()))
+    reg.push((-2i64, "b".clone()))
+    assert bg_has(reg.clone(), "a".clone())
+    assert bg_has(reg.clone(), "b".clone())
+    assert !bg_has(reg.clone(), "c".clone())
+    let reg2 = bg_drop_key(reg.clone(), -1i64)
+    assert !bg_has(reg2.clone(), "a".clone())
+    assert bg_has(reg2.clone(), "b".clone())
 }

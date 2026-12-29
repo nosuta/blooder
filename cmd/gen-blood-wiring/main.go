@@ -47,6 +47,7 @@ type project struct {
 	streamingPaths []string
 	hot            []hotInfo
 	packageBlood   string // raw package.blood content
+	hasBackgroundLoop bool // rpc/entrypoint.blood implements BackgroundLoop
 }
 
 func main() {
@@ -111,6 +112,10 @@ func scanProject(root string) (*project, error) {
 		return nil, fmt.Errorf("no package name in %s", pkgPath)
 	}
 	p.appName = m[1]
+
+	if ep, err := os.ReadFile(filepath.Join(root, "rpc", "entrypoint.blood")); err == nil {
+		p.hasBackgroundLoop = strings.Contains(string(ep), "BackgroundLoop")
+	}
 
 	pbDir := filepath.Join(root, "pb")
 	blooderFiles, _ := filepath.Glob(filepath.Join(pbDir, "*.blooder.blood"))
@@ -291,7 +296,14 @@ pub fn free_bytes_container(payload: Option<std.ffi.Ptr<blooder.BytesContainer>>
 	provides = append(provides,
 		fmt.Sprintf("%s.rpc.AppHandlerLive", p.appName),
 		fmt.Sprintf("%s.rpc.EntryPointLive", p.appName),
+		// Background loops: handlers spawn via
+		// blooder.rpc.spawn_background (the Shim extern above);
+		// the loop body defaults to the noop unless the app's
+		// entry point implements BackgroundLoop.
 	)
+	if !p.hasBackgroundLoop {
+		provides = append(provides, "blooder.rpc.NoopBackgroundLoop")
+	}
 	seenServer := map[string]bool{}
 	for _, s := range p.services {
 		if !seenServer[s.ServerLayer] {
@@ -375,6 +387,10 @@ func (p *project) renderMainJs() string {
 		"std.sys.Clock.Live",
 		fmt.Sprintf("%s.rpc.AppHandlerLive", p.appName),
 		fmt.Sprintf("%s.rpc.EntryPointLive", p.appName),
+		// Shim extern for blooder.rpc.spawn_background
+		// (inert on web: no supervisor loop drains the queue,
+		// the shim symbol is host-stubbed).
+		"blooder.dart_api.Shim",
 	)
 	provides = append(provides, p.serverLayers()...)
 	provideList := strings.Join(provides, ", ")

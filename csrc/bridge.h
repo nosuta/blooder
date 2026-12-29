@@ -27,7 +27,8 @@ typedef struct BlooderJobRecord
     uint8_t has;
     // 0 = RPC request job, 1 = handler-done job (wakes the supervisor
     // so it can join the task and post Done without waiting for the
-    // next request or the watchdog timeout).
+    // next request or the watchdog timeout), 2 = background-loop
+    // spawn job (bytes carry the spawn encoding; port unused).
     uint8_t kind;
     int64_t port;
     uint64_t len;
@@ -37,6 +38,8 @@ typedef struct BlooderJobRecord
 void Blooder_RpcEnqueue(int64_t port, const void *payload);
 // Enqueues a handler-completion job for `port`; never blocks.
 void Blooder_EnqueueDone(int64_t port);
+// Snapshots `data` as a background-spawn job; never blocks.
+void Blooder_EnqueueSpawn(const uint8_t *data, uint64_t size);
 // Head-of-queue record; blocks up to timeout_ms (<0 = forever) for a job.
 BlooderJobRecord Blooder_JobPeek(int64_t timeout_ms);
 // Copies head job bytes into out (cap bytes); returns bytes copied (0 if none).

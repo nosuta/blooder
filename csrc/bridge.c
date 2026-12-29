@@ -136,6 +136,41 @@ void Blooder_RpcEnqueue(int64_t port, const void *payload)
     pthread_mutex_unlock(&blooder_mu);
 }
 
+void Blooder_EnqueueSpawn(const uint8_t *data, uint64_t size)
+{
+    BlooderJob *job = (BlooderJob *)malloc(sizeof(BlooderJob));
+    if (job == NULL)
+    {
+        return;
+    }
+    job->port = 0;
+    job->kind = 2;
+    job->len = size;
+    job->data = (uint8_t *)malloc(job->len ? job->len : 1);
+    if (job->data == NULL)
+    {
+        free(job);
+        return;
+    }
+    if (job->len > 0 && data != NULL)
+    {
+        memcpy(job->data, data, job->len);
+    }
+    job->next = NULL;
+    pthread_mutex_lock(&blooder_mu);
+    if (blooder_tail != NULL)
+    {
+        blooder_tail->next = job;
+    }
+    else
+    {
+        blooder_head = job;
+    }
+    blooder_tail = job;
+    pthread_cond_signal(&blooder_cv);
+    pthread_mutex_unlock(&blooder_mu);
+}
+
 void Blooder_EnqueueDone(int64_t port)
 {
     BlooderJob *job = (BlooderJob *)malloc(sizeof(BlooderJob));

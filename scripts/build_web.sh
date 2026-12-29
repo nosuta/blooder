@@ -44,7 +44,7 @@ WebAssembly.compile(readFileSync(file)).then((mod) => {
     "host_post", "host_now_ms",
     "Dart_InitializeApiDL", "GoDart_PostPointerAddress", "GoDart_CloseNativePort",
     "Blooder_FreeBytesContainer", "Blooder_AllocContainer", "Blooder_RpcEnqueue",
-    "Blooder_EnqueueDone", "Blooder_JobPeek", "Blooder_JobCopy", "Blooder_JobPop",
+    "Blooder_EnqueueDone", "Blooder_EnqueueSpawn", "Blooder_JobPeek", "Blooder_JobCopy", "Blooder_JobPop",
     "Blooder_StartCore",
   ]);
   const imports = WebAssembly.Module.imports(mod);
