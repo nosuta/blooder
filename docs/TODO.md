@@ -494,6 +494,46 @@ codegen second, CLI rewrite last, web last.
       stub), not at signing. Remaining web gaps: direct Fs
       writes from Blood code (toolchain), wasm Net/TLS to
       real relays.
+      Slice 35 (2026-12-29): web relay transport works —
+      and a correction to slice 34. The slice-34 OPFS
+      mechanism never actually completed Blood-side:
+      the worker's sync access handles lock OPFS files
+      against the shim's async writes for the whole
+      handler, so reverse replies never landed (the shim
+      reached the extension, but `host_reverse_wait`
+      timed out; slice 34 verified only the shim half).
+      Both bridges (reverse signer + relay WebSockets)
+      now run over a SharedArrayBuffer the shim creates
+      and posts DIRECTLY to the captured app worker
+      (constructor wrap in `web/web-shim.js`, renamed
+      from nip07-shim.js; Chrome drops SAB-carrying
+      BroadcastChannel messages — they arrive as null —
+      but MessagePort delivery works, probe-verified).
+      Layout in `web/sab_layout.json`: reverse slots
+      (id = nonce), one ws cmd/resp slot pair, 16 inbox
+      slots of 1MiB; `host_reverse_wait` and the new
+      `host_ws_*` imports Atomics.wait on slot states.
+      nostr-blood's Pool gained a web branch: when a
+      std.sys.Net probe fails ENOSYS (wasm), Pool speaks
+      message-level `nostr.transport.JsWs` (new extern
+      service; native C stubs fail closed) instead of
+      http.WsConn — headers/TLS are the browser's. The
+      needs ripple added JsWs across concord-blood
+      (~90 files) and nosuta's entrypoint. The shim also
+      gained modern `nostr.nip44.encrypt/decrypt`
+      preference (legacy fallback). Verified:
+      tool/web_smoke.mjs now protocol-tests both bridges
+      against a simulated shim thread; real-Chrome CDP
+      end-to-end — Emoji SetPackFavorite (fetch EOSE →
+      sign → publish kind 10030 → OK → RPC success) and
+      DmService/Send (fetch kind-10050 lists → 2×NIP44 +
+      2×sign → publish 2× kind 1059 → RPC success);
+      blooder parity --full, nosuta 850 tests + native
+      smoke + flutter analyze. Remaining web gaps:
+      Blood Fs writes (toolchain), HTTP (non-WS) flows
+      like blossom upload, live Sync streams (inert
+      background loops, as before), real-extension
+      testing (fake signer only).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions

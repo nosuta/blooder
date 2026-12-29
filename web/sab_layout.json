@@ -1,0 +1,8 @@
+{
+  "totalBytes": 18089408,
+  "headerBytes": 64,
+  "reverse": { "slots": 4, "slotBytes": 65600, "headerBytes": 64, "maxPayload": 65536, "offset": 64 },
+  "wsCmd": { "offset": 262464, "slotBytes": 1048640, "headerBytes": 64, "maxPayload": 1048576 },
+  "wsResp": { "offset": 1311104, "slotBytes": 64 },
+  "wsInbox": { "slots": 16, "slotBytes": 1048640, "headerBytes": 64, "maxPayload": 1048576, "offset": 1311168 }
+}

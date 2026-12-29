@@ -57,8 +57,8 @@ pub shareable service Transport {
     }
     fn stored_reverse_ctx() -> Option<Ctx> { .None }
     /// Web-only: block until the page-side shim answers the
-    /// reverse call with this id (worker.js polls an OPFS
-    /// reply file; see createReverseWaiter there).
+    /// reverse call with this id (worker.js Atomics.wait on
+    /// a SharedArrayBuffer slot; see createReverseWaiter).
     /// Returns the reply byte count written to out, -2 when out
     /// is too small, -1 on timeout/unavailable. The default
     /// (native) fails immediately; native reverse calls never
@@ -662,11 +662,11 @@ pub fn reverse_call(ctx: Ctx, src: std.tasks.CancelSource, move p: blooder.pb.Pu
         // inside one gd_deliver, so the reply cannot arrive via a
         // later delivery while the handler waits. Post the Push
         // (Dart observers still see it), then block the delivery
-        // thread in Transport.reverse_wait: the JS host polls an
-        // OPFS reply file the page shim fills after answering
-        // (e.g. a NIP-07 extension), so the handler resumes with
-        // the reply inline — the same synchronous semantics as
-        // native. A ReverseResponse envelope from
+        // thread in Transport.reverse_wait: the JS host waits
+        // on a SharedArrayBuffer slot the page shim fills after
+        // answering (e.g. a NIP-07 extension), so the handler
+        // resumes with the reply inline — the same synchronous
+        // semantics as native. A ReverseResponse envelope from
         // a legacy Dart signer still routes to no pending
         // registration and is answered with Done by the shell.
         let push_type_bytes: [u8] = msg.type_.clone()

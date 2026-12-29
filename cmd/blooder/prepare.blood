@@ -111,7 +111,7 @@ fn copy_web_asset(web_dir: str, name: str, embedded: str) -> bool needs { std.sy
     }
 }
 
-/// Copies the embedded worker.js and nip07-shim.js into web/,
+/// Copies the embedded worker.js and web-shim.js into web/,
 /// then ensures the SQLite web assets.
 pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let web_dir = join_path(root, "web")
@@ -121,7 +121,7 @@ pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio, s
     if !copy_web_asset(web_dir.clone(), "worker.js".clone(), worker_js()) {
         return false
     }
-    if !copy_web_asset(web_dir.clone(), "nip07-shim.js".clone(), nip07_shim_js()) {
+    if !copy_web_asset(web_dir.clone(), "web-shim.js".clone(), web_shim_js()) {
         return false
     }
     ensure_sqlite_assets(web_dir)

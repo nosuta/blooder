@@ -780,168 +780,255 @@ function createJsDb() {
   return { ensureSqlite, request };
 }
 
-// --- reverse-call waiter -----------------------------------------------------
+// --- page-shim link (SharedArrayBuffer slots) ------------------------------
 //
-// Web reverse calls (NIP-07 signing) cannot complete through a
-// later delivery: the handler runs synchronously inside one
-// gd_deliver and the reply only arrives afterwards. Instead the
-// Blood side posts the Push and then BLOCKS the worker thread
-// in host_reverse_wait polling an OPFS reply file: a page-side
-// companion script (web/nip07-shim.js, no Dart/bridge changes)
-// polls the OPFS request file, answers it through the browser
-// extension (window.nostr), and writes the reply file; the
-// waiter copies it out and the handler resumes — the same
-// synchronous semantics as native reverse_call. (SharedArrayBuffer
-// slots + BroadcastChannel were tried first; Chrome does not
-// deliver SAB-carrying BroadcastChannel messages worker<->page.
-// OPFS is shared per origin and works in both directions.)
-// File naming is locked by web/reverse_wait_layout.json
-// (asserted in tool/web_smoke.mjs). One reverse call is
-// outstanding at a time (delivery-driven single thread), slots
-// are keyed by reverse id modulo the slot count, and the
-// reverse id doubles as the request nonce so a grown-buffer
-// retry never re-signs.
-const REVERSE_WAIT_LAYOUT = {
-  slots: 4,
-  reqPrefix: "blooder-rev-req-",
-  respPrefix: "blooder-rev-resp-",
+// Web reverse calls (NIP-07 signing) and relay WebSockets both
+// need data to cross between the page shim (web/web-shim.js,
+// owns window.nostr and the browser WebSockets) and this
+// worker while a wasm handler is synchronously executing —
+// the worker event loop is blocked then, so messages cannot
+// be delivered, and OPFS cannot be used either (the worker's
+// sync access handles lock files against the shim's writes).
+// The working channel is a SharedArrayBuffer the shim creates
+// and posts directly to this worker (MessagePort.postMessage
+// delivers SABs; BroadcastChannel drops them in Chrome), with
+// the worker polling slot states via Atomics.wait — the same
+// blocking semantics as native. Layout is locked by
+// web/sab_layout.json (asserted in tool/web_smoke.mjs):
+//
+//   word 0 (offset 0): adoption ack (worker writes 1).
+//   reverse slots: state 0/1(request)/2(reply), w2 = reverse
+//     id nonce, w3 = type length, w1 = payload length, type
+//     text in header bytes 16..64, payload after the header.
+//   ws cmd slot: state 0/1, w2 = op (1 connect, 2 send,
+//     3 close), w3 = conn id, w1 = payload length, payload
+//     after the header (url / frame text / close reason).
+//   ws resp slot: state 0/1, w2 = ok, w3 = conn id.
+//   ws inbox slots: state 0/2(message)/3(closed), w1 = length.
+//
+// One reverse call and one ws command are outstanding at a
+// time (delivery-driven single thread).
+const SAB_LAYOUT = {
+  totalBytes: 18089408,
+  headerBytes: 64,
+  reverse: { slots: 4, slotBytes: 65600, headerBytes: 64, maxPayload: 65536, offset: 64 },
+  wsCmd: { offset: 262464, slotBytes: 1048640, headerBytes: 64, maxPayload: 1048576 },
+  wsResp: { offset: 1311104, slotBytes: 64 },
+  wsInbox: { slots: 16, slotBytes: 1048640, headerBytes: 64, maxPayload: 1048576, offset: 1311168 },
 };
 
-function createReverseWaiter(getMemory) {
-  const L = REVERSE_WAIT_LAYOUT;
-  let reqHandles = [];
-  let respHandles = [];
-  let ready = false;
-
-  async function prepare() {
-    try {
-      if (
-        typeof navigator === "undefined" ||
-        !navigator.storage ||
-        typeof navigator.storage.getDirectory !== "function" ||
-        typeof FileSystemSyncAccessHandle === "undefined"
-      ) {
-        return;
+function createSabLink() {
+  let sab = null;
+  let i32 = null;
+  let u8 = null;
+  return {
+    // Adopt the shim's SharedArrayBuffer (called from
+    // handleMessage on the {type:"blooder-sab"} offer).
+    adopt(candidate) {
+      if (Object.prototype.toString.call(candidate) !== "[object SharedArrayBuffer]") {
+        return false;
       }
-      const dir = await navigator.storage.getDirectory();
-      const reqs = [];
-      const resps = [];
-      for (let i = 0; i < L.slots; i++) {
-        const rq = await dir.getFileHandle(L.reqPrefix + i + ".json", { create: true });
-        const rp = await dir.getFileHandle(L.respPrefix + i + ".json", { create: true });
-        reqs.push(await rq.createSyncAccessHandle());
-        resps.push(await rp.createSyncAccessHandle());
-      }
-      reqHandles = reqs;
-      respHandles = resps;
-      ready = true;
-    } catch (_) {
-      ready = false;
-    }
+      if (candidate.byteLength < SAB_LAYOUT.totalBytes) return false;
+      sab = candidate;
+      i32 = new Int32Array(sab);
+      u8 = new Uint8Array(sab);
+      Atomics.store(i32, 0, 1);
+      return true;
+    },
+    ready() {
+      return sab !== null;
+    },
+    sab() {
+      return sab;
+    },
+    i32() {
+      return i32;
+    },
+    u8() {
+      return u8;
+    },
+  };
+}
+
+function sabWaitWhileEq(i32view, idx, eqValue, deadline) {
+  for (;;) {
+    if (Atomics.load(i32view, idx) !== eqValue) return true;
+    const remain = deadline - Date.now();
+    if (remain <= 0) return Atomics.load(i32view, idx) !== eqValue;
+    Atomics.wait(i32view, idx, eqValue, Math.min(remain, 50));
   }
+}
 
-  function b64encode(bytes) {
-    let bin = "";
-    const CHUNK = 8192;
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-    }
-    return btoa(bin);
-  }
-
-  function b64decode(s) {
-    const bin = atob(s);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  const scratch = (() => {
-    try {
-      return new Int32Array(new SharedArrayBuffer(4));
-    } catch (_) {
-      return null;
-    }
-  })();
-
-  function sleepSlice(ms) {
-    if (scratch) {
-      Atomics.wait(scratch, 0, 0, ms);
-    } else {
-      const end = Date.now() + ms;
-      while (Date.now() < end) { /* spin fallback */ }
-    }
-  }
-
-  function readReply(slot, nonce) {
-    const h = respHandles[slot];
-    const buf = new Uint8Array(4 * 1024 * 1024);
-    let n = 0;
-    try {
-      n = h.read(buf, { at: 0 });
-    } catch (_) {
-      return null;
-    }
-    if (!n) return null;
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(buf.subarray(0, n)));
-      if (!parsed || parsed.nonce !== nonce) return null;
-      return b64decode(String(parsed.payloadB64 || ""));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  // Block until the page shim answers the reverse call with
-  // this id, copy the reply to outPtr, return its length as
-  // BigInt (i64 ABI). -2n = outCap too small (reply file stays
-  // for a grown retry), -1n = timeout/unavailable.
+// Reverse-call waiter over SAB slots (see header above).
+function createReverseWaiter(getMemory, link) {
+  const L = SAB_LAYOUT.reverse;
   function waitFor(id, typePtr, typeLen, payloadPtr, payloadLen, outPtr, outCap, timeoutMs) {
-    if (!ready) return -1n;
-    const slot = (((Number(id) % L.slots) + L.slots) % L.slots);
-    const nonce = String(id);
-    // A previous attempt may have left the reply behind (the
-    // caller retries with a bigger buffer): consume it first
-    // without re-asking the shim.
-    const existing = readReply(slot, nonce);
-    if (!existing) {
-      const mem = () => new Uint8Array(getMemory().buffer);
-      const typeText = new TextDecoder().decode(
-        mem().subarray(Number(typePtr), Number(typePtr) + Number(typeLen)),
-      );
+    if (!link.ready()) return -1n;
+    const i32 = link.i32();
+    const u8 = link.u8();
+    const slot = Math.abs(Number(id)) % L.slots;
+    const base = L.offset + slot * L.slotBytes;
+    const w = base / 4;
+    const nonce = Number(id) | 0;
+    const mem = () => new Uint8Array(getMemory().buffer);
+    const already = Atomics.load(i32, w) === 2 && i32[w + 2] === nonce;
+    if (!already) {
+      const typeText = mem().subarray(Number(typePtr), Number(typePtr) + Number(typeLen)).slice();
       const payload = mem()
         .subarray(Number(payloadPtr), Number(payloadPtr) + Number(payloadLen))
         .slice();
-      const reqText = JSON.stringify({
-        nonce,
-        type: typeText,
-        payloadB64: b64encode(payload),
-      });
-      const reqBytes = new TextEncoder().encode(reqText);
-      const rq = reqHandles[slot];
-      rq.truncate(0);
-      rq.write(reqBytes, { at: 0 });
-      rq.flush();
+      if (typeText.length > 48 || payload.length > L.maxPayload) return -1n;
+      u8.set(typeText, base + 16);
+      u8.set(payload, base + L.headerBytes);
+      i32[w + 1] = payload.length;
+      i32[w + 2] = nonce;
+      i32[w + 3] = typeText.length;
+      Atomics.store(i32, w, 1);
+      Atomics.notify(i32, w);
     }
     const deadline = Date.now() + Math.max(0, Number(timeoutMs));
     for (;;) {
-      const reply = readReply(slot, nonce);
-      if (reply) {
-        if (reply.length > Number(outCap)) return -2n;
-        new Uint8Array(getMemory().buffer, Number(outPtr), reply.length).set(reply);
-        try {
-          respHandles[slot].truncate(0);
-          respHandles[slot].flush();
-        } catch (_) { /* stale reply is nonce-mismatched next time */ }
-        return BigInt(reply.length);
+      if (Atomics.load(i32, w) === 2 && i32[w + 2] === nonce) {
+        const len = i32[w + 1];
+        if (len < 0 || len > Number(outCap)) return -2n;
+        const data = u8.subarray(base + L.headerBytes, base + L.headerBytes + len).slice();
+        // Consume before copying out so a grown retry re-asks
+        // nothing (state 2 with this nonce is the retry cue).
+        new Uint8Array(getMemory().buffer, Number(outPtr), len).set(data);
+        Atomics.store(i32, w, 0);
+        return BigInt(len);
       }
       const remain = deadline - Date.now();
       if (remain <= 0) return -1n;
-      sleepSlice(Math.min(remain, 10));
+      Atomics.wait(i32, w, 1, Math.min(remain, 50));
+    }
+  }
+  return { waitFor, ready: () => link.ready() };
+}
+
+// Message-level WebSocket link over SAB slots (see header).
+// The shim owns the browser WebSockets; this side issues
+// connect/send/close commands and polls per-slot inboxes.
+function createJsWs(getMemory, link) {
+  const C = SAB_LAYOUT.wsCmd;
+  const R = SAB_LAYOUT.wsResp;
+  const IN = SAB_LAYOUT.wsInbox;
+  const pongPending = new Set();
+
+  function memView(ptr, len) {
+    return new Uint8Array(getMemory().buffer, Number(ptr), Number(len));
+  }
+
+  function transact(op, conn, payload, timeoutMs) {
+    const i32 = link.i32();
+    const u8 = link.u8();
+    const cw = C.offset / 4;
+    const rw = R.offset / 4;
+    u8.set(payload, C.offset + C.headerBytes);
+    i32[cw + 1] = payload.length;
+    i32[cw + 2] = op;
+    i32[cw + 3] = conn;
+    Atomics.store(i32, cw, 1);
+    Atomics.notify(i32, cw);
+    const ok = sabWaitWhileEq(i32, rw, 0, Date.now() + Math.max(0, Number(timeoutMs)));
+    if (!ok) return null;
+    const res = { ok: i32[rw + 2], conn: i32[rw + 3] };
+    Atomics.store(i32, rw, 0);
+    Atomics.store(i32, cw, 0);
+    return res;
+  }
+
+  // Returns the inbox slot handle as BigInt (i64 ABI), -1n on failure.
+  function connect(urlPtr, urlLen, timeoutMs) {
+    if (!link.ready()) return -1n;
+    const url = memView(urlPtr, urlLen).slice();
+    const res = transact(1, 0, url, timeoutMs);
+    if (!res || res.ok !== 1 || res.conn < 0 || res.conn >= IN.slots) return -1n;
+    pongPending.delete(res.conn);
+    // NOTE: no inbox-state reset here — the shim clears stale
+    // slot state when it assigns the slot (before the socket
+    // opens), and resetting after the resp could erase a
+    // message that already landed.
+    return BigInt(res.conn);
+  }
+
+  // 0 = accepted, -1 = failed.
+  function send(conn, ptr, len, timeoutMs) {
+    if (!link.ready()) return -1;
+    const payload = memView(ptr, len).slice();
+    const res = transact(2, Number(conn), payload, timeoutMs);
+    return res && res.ok === 1 ? 0 : -1;
+  }
+
+  // The browser stack answers pings itself; record a synthetic
+  // pong for the next recv (PoolCore liveness bookkeeping).
+  function ping(conn) {
+    if (!link.ready()) return -1;
+    pongPending.add(Number(conn));
+    return 0;
+  }
+
+  // Best effort: 0 when the shim acknowledged, -1 otherwise.
+  // (code/reason ride the cmd slot header/payload: reason is
+  // the payload, code packs into the resp-side conn word slot
+  // reuse — see shim close handling; code uses w2 of cmd.)
+  function closeConn(conn, code, reasonPtr, reasonLen) {
+    const slot = Number(conn);
+    let rc = -1;
+    if (link.ready()) {
+      const reason = memView(reasonPtr, reasonLen).slice();
+      const i32 = link.i32();
+      const cw = C.offset / 4;
+      // Stash the close code in the cmd slot's w1-adjacent aux
+      // is lost; encode as payload prefix is overkill — the
+      // shim reads code from header word 4 (see below).
+      i32[cw + 4] = Number(code);
+      const res = transact(3, slot, reason, 3000);
+      rc = res && res.ok === 1 ? 0 : -1;
+    }
+    pongPending.delete(slot);
+    return rc;
+  }
+
+  // Block until a frame arrives: byte count (BigInt) copied to
+  // outPtr (one whole message), 0n = timeout, 2n = synthetic
+  // pong, -1n = closed/failed, -2n = outCap too small (the
+  // frame stays queued for a grown retry).
+  function recv(conn, outPtr, outCap, timeoutMs) {
+    if (!link.ready()) return -1n;
+    const slot = Number(conn);
+    if (slot < 0 || slot >= IN.slots) return -1n;
+    const i32 = link.i32();
+    const u8 = link.u8();
+    const base = IN.offset + slot * IN.slotBytes;
+    const w = base / 4;
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs));
+    for (;;) {
+      if (pongPending.has(slot)) {
+        pongPending.delete(slot);
+        return 2n;
+      }
+      const state = Atomics.load(i32, w);
+      if (state === 3) {
+        Atomics.store(i32, w, 0);
+        return -1n;
+      }
+      if (state === 2) {
+        const len = i32[w + 1];
+        if (len < 0 || len > Number(outCap)) return -2n;
+        const data = u8.subarray(base + IN.headerBytes, base + IN.headerBytes + len).slice();
+        Atomics.store(i32, w, 0);
+        Atomics.notify(i32, w);
+        memView(outPtr, len).set(data);
+        return BigInt(len);
+      }
+      const remain = deadline - Date.now();
+      if (remain <= 0) return 0n;
+      Atomics.wait(i32, w, 0, Math.min(remain, 50));
     }
   }
 
-  return { prepare, waitFor, ready: () => ready };
+  return { connect, send, recv, ping, close: closeConn, ready: () => link.ready() };
 }
 
 // --- host factory ----------------------------------------------------------
@@ -1028,7 +1115,9 @@ function createBlooderHost(wasmSource, options = {}) {
   }
   const wasiFs = createWasiFs(fsStore, memory, () => fsSave(fsStore));
   const jsDb = createJsDb();
-  const reverseWaiter = createReverseWaiter(memory);
+  const sabLink = createSabLink();
+  const reverseWaiter = createReverseWaiter(memory, sabLink);
+  const jsWs = createJsWs(memory, sabLink);
   // Session-scoped string KV for the wasm side (e.g. std.hot
   // box handles that must be rediscovered across gd_* calls).
   // In-memory only: same lifetime as the boxes it locates.
@@ -1069,6 +1158,23 @@ function createBlooderHost(wasmSource, options = {}) {
     // small, -1n on timeout/unavailable.
     host_reverse_wait(id, typePtr, typeLen, payloadPtr, payloadLen, outPtr, outCap, timeoutMs) {
       return reverseWaiter.waitFor(Number(id), Number(typePtr), Number(typeLen), Number(payloadPtr), Number(payloadLen), Number(outPtr), Number(outCap), Number(timeoutMs));
+    },
+    // Message-level WebSocket link to the page shim (see
+    // createJsWs). i64 returns are BigInt; send/ping/close are i32.
+    host_ws_connect(urlPtr, urlLen, timeoutMs) {
+      return jsWs.connect(urlPtr, urlLen, timeoutMs);
+    },
+    host_ws_send(conn, ptr, len, timeoutMs) {
+      return jsWs.send(conn, ptr, len, timeoutMs);
+    },
+    host_ws_recv(conn, outPtr, outCap, timeoutMs) {
+      return jsWs.recv(conn, outPtr, outCap, timeoutMs);
+    },
+    host_ws_ping(conn) {
+      return jsWs.ping(conn);
+    },
+    host_ws_close(conn, code, reasonPtr, reasonLen) {
+      return jsWs.close(conn, code, reasonPtr, reasonLen);
     },
     // JSON request/response against the JS SQLite host (see
     // createJsDb). Returns the response byte count written to
@@ -1141,7 +1247,6 @@ function createBlooderHost(wasmSource, options = {}) {
       // smokes); DB requests then fail with typed errors instead
       // of breaking instantiation.
       await jsDb.ensureSqlite().catch(() => {});
-      await reverseWaiter.prepare();
       const mod =
         wasmSource instanceof WebAssembly.Module
           ? wasmSource
@@ -1169,6 +1274,12 @@ function createBlooderHost(wasmSource, options = {}) {
     // One worker message: [Uint8Array, SharedArrayBuffer?, slots?,
     // slotBytes?] as posted by the Dart bridge.
     handleMessage(data) {
+      // Page-shim SAB offer (web/web-shim.js): adopt and ack via
+      // the SAB header word; never reaches the Dart envelope path.
+      if (data && data.type === "blooder-sab" && data.sab) {
+        sabLink.adopt(data.sab);
+        return;
+      }
       try {
         const bytes = data[0] instanceof Uint8Array ? data[0] : new Uint8Array(data[0]);
         if (data.length > 1) {
@@ -1194,7 +1305,7 @@ function createBlooderHost(wasmSource, options = {}) {
 // this classic script in a vm context and retrieves the factory).
 if (typeof globalThis !== 'undefined') {
   globalThis.__createBlooderHost = createBlooderHost;
-  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage, createJsDb, createReverseWaiter, REVERSE_WAIT_LAYOUT };
+  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage, createJsDb, createReverseWaiter, createJsWs, createSabLink, SAB_LAYOUT };
 }
 
 // --- classic worker bootstrap ---------------------------------------------

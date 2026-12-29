@@ -9,7 +9,7 @@ Package {
             "Dart_InitializeApiDL", "GoDart_PostPointerAddress", "GoDart_CloseNativePort",
             "Blooder_FreeBytesContainer", "Blooder_AllocContainer", "Blooder_RpcEnqueue", "Blooder_EnqueueDone", "Blooder_EnqueueSpawn",
             "Blooder_JobPeek", "Blooder_JobCopy", "Blooder_JobPop", "Blooder_StartCore",
-            "host_post", "host_now_ms", "host_db_request", "host_is_web", "host_reverse_wait", "host_state_get", "host_state_set", "blooder_host_stub_reset", "blooder_host_stub_log",
+            "host_post", "host_now_ms", "host_db_request", "host_is_web", "host_reverse_wait", "host_state_get", "host_state_set", "host_ws_connect", "host_ws_send", "host_ws_recv", "host_ws_ping", "host_ws_close", "blooder_host_stub_reset", "blooder_host_stub_log",
         ]
         common: Link {
             c_sources: [

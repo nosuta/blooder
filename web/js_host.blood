@@ -22,10 +22,10 @@ shareable extern service JsHost {
     fn post(port: i64, data: [u8]) -> i32 = "host_post"
     fn now_ms() -> u64 = "host_now_ms"
     /// Blocks the worker thread until the page shim answers the
-    /// reverse call with this id (OPFS request/reply files;
+    /// reverse call with this id (SharedArrayBuffer slots;
     /// web/worker.js createReverseWaiter). Returns the reply
     /// byte count written to out, -2 when out is too small
-    /// (reply file stays for a grown retry), -1 on timeout.
+    /// (reply stays for a grown retry), -1 on timeout.
     fn reverse_wait(id: i64, req_type: [u8], req_payload: [u8], mut out: [u8], timeout_ms: i64) -> i64 = "host_reverse_wait"
     /// Session KV (worker.js hostState map; native stub is
     /// empty/no-op): byte count written, -1 absent, -2 too small.

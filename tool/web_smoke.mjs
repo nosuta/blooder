@@ -11,6 +11,7 @@
 
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { Worker as ThreadWorker } from 'node:worker_threads';
 import assert from 'node:assert/strict';
 
 const wasmPath = process.argv[2] ?? 'build/web/worker.wasm';
@@ -364,21 +365,99 @@ assert.deepEqual(messages, [], 'pump must not post');
   assert.equal(badDb.ok, false, 'exec on unknown db id reports failure');
 }
 
-// --- reverse-call waiter ---------------------------------------------------
-// Layout lockstep with web/reverse_wait_layout.json. In node
-// there is no OPFS sync access handle, so prepare() reports
-// not-ready and waitFor fails fast with -1n (the browser path
-// is covered by the CDP harness, not this smoke).
+// --- SAB page-shim link: layout lockstep + protocol -------------------------
+// The shim simulation runs in a worker_thread (the main thread
+// blocks in Atomics.wait inside waitFor/recv, like the real
+// worker). It answers one reverse slot by echoing the payload
+// and drives one ws inbox slot with a canned relay message.
 {
   const internals = sandbox.__blooderWebInternals;
+  assert.equal(typeof internals.createSabLink, 'function', 'worker.js must expose the SAB link');
   assert.equal(typeof internals.createReverseWaiter, 'function', 'worker.js must expose the reverse waiter');
-  const layout = JSON.parse(readFileSync(new URL('../web/reverse_wait_layout.json', import.meta.url), 'utf8'));
-  assert.deepEqual(JSON.parse(JSON.stringify(internals.REVERSE_WAIT_LAYOUT)), layout, 'reverse wait layout lockstep');
+  assert.equal(typeof internals.createJsWs, 'function', 'worker.js must expose the JS WebSocket bridge');
+  const layout = JSON.parse(readFileSync(new URL('../web/sab_layout.json', import.meta.url), 'utf8'));
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.SAB_LAYOUT)), layout, 'sab layout lockstep');
+  assert.equal(layout.totalBytes, 18089408, 'sab total size pinned');
+
+  const sab = new SharedArrayBuffer(layout.totalBytes);
+  const simSrc = `
+    const { workerData } = require('worker_threads');
+    const sab = workerData.sab;
+    const L = workerData.layout;
+    const i32 = new Int32Array(sab);
+    const u8 = new Uint8Array(sab);
+    const enc = new TextEncoder();
+    setInterval(() => {
+      const R = L.reverse;
+      for (let slot = 0; slot < R.slots; slot++) {
+        const base = R.offset + slot * R.slotBytes;
+        const w = base / 4;
+        if (Atomics.load(i32, w) !== 1) continue;
+        const len = i32[w + 1];
+        const nonce = i32[w + 2];
+        const payload = u8.slice(base + R.headerBytes, base + R.headerBytes + len);
+        u8.set(payload, base + R.headerBytes);
+        i32[w + 1] = payload.length;
+        i32[w + 2] = nonce;
+        Atomics.store(i32, w, 2);
+        Atomics.notify(i32, w);
+      }
+      const C = L.wsCmd;
+      const cw = C.offset / 4;
+      if (Atomics.load(i32, cw) === 1) {
+        const op = i32[cw + 2];
+        const rw = L.wsResp.offset / 4;
+        if (op === 1) {
+          i32[rw + 2] = 1;
+          i32[rw + 3] = 0;
+          const IN = L.wsInbox;
+          const base = IN.offset;
+          const w = base / 4;
+          const msg = enc.encode('hello-relay');
+          u8.set(msg, base + IN.headerBytes);
+          i32[w + 1] = msg.length;
+          Atomics.store(i32, w, 2);
+          Atomics.notify(i32, w);
+        } else {
+          i32[rw + 2] = 1;
+          i32[rw + 3] = i32[cw + 3];
+        }
+        Atomics.store(i32, cw, 0);
+        Atomics.store(i32, rw, 1);
+        Atomics.notify(i32, rw);
+      }
+    }, 1);
+  `;
+  const sim = new ThreadWorker(simSrc, {
+    eval: true,
+    workerData: { sab, layout },
+  });
+
+  const link = internals.createSabLink();
+  assert.equal(link.ready(), false, 'link starts unadopted');
+  assert.equal(link.adopt(sab), true, 'link adopts the SAB');
+  assert.equal(new Int32Array(sab)[0], 1, 'adoption ack written to header word 0');
+
   const fakeMemory = { buffer: new ArrayBuffer(65536) };
-  const waiter = internals.createReverseWaiter(() => fakeMemory);
-  await waiter.prepare();
-  assert.equal(waiter.ready(), false, 'no OPFS sync access in node: waiter not ready');
-  assert.equal(waiter.waitFor(9n, 1000, 9, 1100, 12, 2000, 100, 100), -1n, 'unavailable waiter returns -1n');
+  const mem = new Uint8Array(fakeMemory.buffer);
+  mem.set(new TextEncoder().encode('test/Type'), 1000);
+  mem.set(new TextEncoder().encode('ping'), 1100);
+
+  const waiter = internals.createReverseWaiter(() => fakeMemory, link);
+  const n = waiter.waitFor(7n, 1000, 9, 1100, 4, 2000, 100, 3000);
+  assert.equal(n, 4n, 'reverse waiter returns echoed reply length');
+  assert.equal(new TextDecoder().decode(mem.subarray(2000, 2004)), 'ping', 'reverse reply bytes copied out');
+
+  const bridge = internals.createJsWs(() => fakeMemory, link);
+  const conn = bridge.connect(1200, 9, 3000);
+  assert.equal(conn, 0n, 'ws connect returns shim slot 0');
+  const got = bridge.recv(conn, 3000, 100, 3000);
+  assert.equal(got, 11n, 'ws recv returns canned message length');
+  assert.equal(new TextDecoder().decode(mem.subarray(3000, 3011)), 'hello-relay', 'ws recv bytes copied out');
+  assert.equal(bridge.recv(conn, 3000, 100, 50), 0n, 'ws recv times out clean when idle');
+  assert.equal(bridge.send(conn, 1100, 4, 3000), 0, 'ws send acknowledged');
+  assert.equal(bridge.close(conn, 1000, 1000, 0), 0, 'ws close acknowledged');
+  await sim.terminate();
 }
 
 console.log('web_smoke: PASS', wasmPath);

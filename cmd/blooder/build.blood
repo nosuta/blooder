@@ -237,8 +237,8 @@ pub fn lib_web(ctx: Ctx) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         err_line("blooder lib web: failed to write build/web/worker.js")
         return false
     }
-    if !write_text_file(join_path(ctx.root, "build/web/nip07-shim.js"), nip07_shim_js()) {
-        err_line("blooder lib web: failed to write build/web/nip07-shim.js")
+    if !write_text_file(join_path(ctx.root, "build/web/web-shim.js"), web_shim_js()) {
+        err_line("blooder lib web: failed to write build/web/web-shim.js")
         return false
     }
     if !ensure_sqlite_assets(join_path(ctx.root, "build/web")) {
