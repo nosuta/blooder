@@ -16,6 +16,11 @@ fi
 is_wasm=0
 for a in "$@"; do
   case "$a" in *wasm32*) is_wasm=1 ;; esac
+  # Blood probes the compiler with -print-targets (no wasm32 arg):
+  # delegate those to the wasi clang, whose target list includes
+  # wasm32 — some Apple clangs (CI runners) omit it and the probe
+  # then wrongly concludes there is no WebAssembly backend.
+  case "$a" in *print-targets*) is_wasm=1 ;; esac
 done
 if [ "$is_wasm" = "0" ]; then
   exec /usr/bin/clang "$@"
