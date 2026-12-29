@@ -389,8 +389,16 @@ codegen second, CLI rewrite last, web last.
       template_data regen diff, ring JSON cmp vs blooder, web build +
       node smoke; --full adds ffi smoke, bench rerun (hot 0.145µs /
       envelope p50 34µs, recorded in benchmark/RESULTS.md) and the
-      template smoke. CI draft in `.github/workflows/test.yml`
-      (Go job + macOS parity job; not yet run on GitHub.)
+      template smoke. CI (`.github/workflows/test.yml`: Go job
+      ubuntu+macOS, parity core on macOS) first went green
+      2026-12-29 (run 52453676392, attempt 2 — attempt 1 died
+      in the macOS runner queue). Getting there took three
+      workflow fixes: PATH must be set inside the install
+      step itself, the pinned toolchain must be selected
+      explicitly (BLOOD_TOOLCHAIN=0.0.25; the installer's
+      newer default refuses the pin), and wasmwrap/clang
+      delegates -print-targets probes to the wasi clang
+      (CI's Apple clang omits wasm32 from its target list).
 - [ ] Tag/release flow mirrors blooder (pubspec version = tag; Blood
       package tagged in lockstep; never move a published tag).
 
