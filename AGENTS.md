@@ -156,11 +156,17 @@ without new evidence:
   `gd_deliver` export runs the shared routing core (`handle_job`)
   and the handler synchronously to completion inside the call, with
   shell state in a `std.hot` box threaded as an opaque u64 handle
-  (the nostr-blood web pattern). Forced deviations from native:
-  reverse calls post the Push and fail rather than blocking for a
-  reply that can only arrive via a later delivery (`Ctx.web`); the
-  10s deadline cannot preempt a running handler (`gd_pump` scan is
-  parity-only); stream handlers burst their frames. Egress is the
+  (the nostr-blood web pattern). Reverse calls block: the web
+  branch posts the Push, then `Transport.reverse_wait` →
+  `host_reverse_wait` writes the request to an OPFS file and
+  the worker polls the reply file (page shim
+  `web/nip07-shim.js` answers via `window.nostr`; layout in
+  `web/reverse_wait_layout.json`) — SAB/BroadcastChannel was
+  tried first and Chrome does not deliver SAB-carrying
+  channel messages worker↔page. Remaining forced deviations:
+  the 10s deadline cannot preempt a running handler
+  (`gd_pump` scan is parity-only); stream handlers burst
+  their frames. Egress is the
   `blooder.rpc.Transport` service: `DartTransport` natively,
   `WebTransport` on web (stamps `Response.request_port`, pushes
   stamp 0, posts via the `host_post` import). The web store
@@ -329,6 +335,10 @@ Step 3 slices 1-33 (LoginNip07 included via the
 Transport stored-ctx + bounded reverse bridge; web store
 unblocked via JS-host SQLite bypassing the toolchain
 wasm-Fs bug, browser-verified Init+migrate over OPFS;
-no 501s remain). Parity gates are
+no 501s remain). Slice 34: web NIP-07 signing works —
+reverse calls block worker-side on OPFS request/reply files
+answered by the page shim (window.nostr), browser-verified
+against a fake extension signer (publish then fails only on
+the wasm Net stub). Parity gates are
 checked off (scripts/parity.sh --full PASS, CI green). See
 `docs/TODO.md`.

@@ -91,30 +91,37 @@ pub fn write_version_dart(root: str) -> bool needs { std.sys.Fs, std.sys.Process
     write_text_file(join_path(root, "lib/version/version.dart"), content)
 }
 
-/// Copies the embedded worker.js into web/, preserving a
-/// customised host file the way blooder does (current template lands
-/// beside it as worker.js.blooder with a note).
+/// Copies one embedded web asset into web/, preserving a
+/// customised file the way blooder does (current template lands
+/// beside it as <name>.blooder with a note).
+fn copy_web_asset(web_dir: str, name: str, embedded: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let target = join_path(web_dir.clone(), name.clone())
+    match read_text_opt(target.clone()) {
+        .Some(existing) => {
+            if existing == embedded {
+                return true
+            }
+            if !write_text_file("${target}.blooder", embedded.clone()) {
+                return false
+            }
+            err_line("  note: web/${name} is customised; the current blooder template is in web/${name}.blooder")
+            true
+        }
+        .None => write_text_file(target, embedded),
+    }
+}
+
+/// Copies the embedded worker.js and nip07-shim.js into web/,
+/// then ensures the SQLite web assets.
 pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let web_dir = join_path(root, "web")
     if !is_dir(web_dir) {
         return true
     }
-    let target = join_path(web_dir, "worker.js")
-    let embedded = worker_js()
-    let worker_ok: bool = match read_text_opt(target) {
-        .Some(existing) => {
-            if existing == embedded {
-                true
-            } else if !write_text_file("${target}.blooder", embedded) {
-                false
-            } else {
-                err_line("  note: web/worker.js is customised; the current blooder template is in web/worker.js.blooder")
-                true
-            }
-        }
-        .None => write_text_file(target, embedded),
+    if !copy_web_asset(web_dir.clone(), "worker.js".clone(), worker_js()) {
+        return false
     }
-    if !worker_ok {
+    if !copy_web_asset(web_dir.clone(), "nip07-shim.js".clone(), nip07_shim_js()) {
         return false
     }
     ensure_sqlite_assets(web_dir)

@@ -56,6 +56,14 @@ pub shareable service Transport {
         inbox.release()
     }
     fn stored_reverse_ctx() -> Option<Ctx> { .None }
+    /// Web-only: block until the page-side shim answers the
+    /// reverse call with this id (worker.js polls an OPFS
+    /// reply file; see createReverseWaiter there).
+    /// Returns the reply byte count written to out, -2 when out
+    /// is too small, -1 on timeout/unavailable. The default
+    /// (native) fails immediately; native reverse calls never
+    /// take this path.
+    fn reverse_wait(_id: i64, _push_type: [u8], _payload: [u8], mut _out: [u8], _timeout_ns: u64) -> i64 { -1i64 }
 }
 
 /// Native transport over the Dart API DL shim: allocate in C, post
@@ -650,14 +658,36 @@ pub fn reverse_call(ctx: Ctx, src: std.tasks.CancelSource, move p: blooder.pb.Pu
     let id = ctx.reverse_next.with { a => a.fetch_add(1i64, std.sync.Ordering.Relaxed) } + 1i64
     let msg = blooder.pb.Push { type_: p.type_, payload: p.payload, reverse_port: id }
     if ctx.web {
-        // Web delivery-driven dispatch cannot block for the reply (it
-        // arrives via a later host delivery). Post the Push so Dart
-        // can still react, then report failure — handlers surface
-        // "reverse call failed" like a native timeout. The eventual
-        // ReverseResponse is routed to no pending registration and
-        // answered with Done by the web shell.
+        // Web delivery-driven dispatch runs handlers synchronously
+        // inside one gd_deliver, so the reply cannot arrive via a
+        // later delivery while the handler waits. Post the Push
+        // (Dart observers still see it), then block the delivery
+        // thread in Transport.reverse_wait: the JS host polls an
+        // OPFS reply file the page shim fills after answering
+        // (e.g. a NIP-07 extension), so the handler resumes with
+        // the reply inline — the same synchronous semantics as
+        // native. A ReverseResponse envelope from
+        // a legacy Dart signer still routes to no pending
+        // registration and is answered with Done by the shell.
+        let push_type_bytes: [u8] = msg.type_.clone()
+        let payload_vec: Vec<u8> = msg.payload.clone()
         let _ = push(ctx, msg)
-        return .None
+        let cap: u64 = 65536u64
+        let reply: Option<Vec<u8>> = loop (n: u64 = 0u64) {
+            let out: Vec<u8> = Vec.filled(cap, 0u8)
+            let written: i64 = Transport.reverse_wait(id, push_type_bytes, payload_vec.view_of(), mut out.view_of_mut(), 30000000000u64)
+            if written == -2i64 && cap < 16777216u64 {
+                cap *= 2u64
+                continue(n + 1u64)
+            }
+            if written < 0i64 {
+                break .None
+            }
+            let reply_bytes: Vec<u8> = []
+            reply_bytes.push_bytes(out.view_of()[0u64..written.to_u64()])
+            break .Some(reply_bytes.clone())
+        }
+        return reply
     }
     let ch = std.sync.Channel.new(1u64)
     let sink = ch.sink()

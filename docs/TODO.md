@@ -452,6 +452,48 @@ codegen second, CLI rewrite last, web last.
       round-trip (signing ops post the Push and fail on
       web, as with the echo Ask deviation); direct Fs
       writes from Blood code remain toolchain-broken.
+      Slice 34 (2026-12-29): web reverse calls complete —
+      NIP-07 signing works on web. `reverse_call`'s web
+      branch now posts the Push and blocks the delivery
+      thread in `Transport.reverse_wait` (new service op,
+      default `-1` native) → `host_reverse_wait`: worker.js
+      writes `{nonce, type, payloadB64}` to an OPFS request
+      file and polls the matching reply file (sync access
+      handles, 10ms Atomics.wait slices; layout in
+      `web/reverse_wait_layout.json`, slots keyed by reverse
+      id modulo 4, the id doubles as the nonce so a
+      grown-buffer retry never re-signs — `-2` keeps the
+      reply file). The page-side companion
+      `web/nip07-shim.js` (shipped by `blooder prepare` /
+      `lib web`, embedded via gen_template_data) polls the
+      request files and answers through `window.nostr`
+      (SignEvent/Nip44Encrypt/Nip44Decrypt, minimal protobuf
+      both ways); no Dart bridge is involved, and nosuta's
+      Dart signer install was removed so the extension is
+      never prompted twice. (SharedArrayBuffer slots via
+      BroadcastChannel were tried first; Chrome does not
+      deliver SAB-carrying channel messages worker↔page —
+      OPFS is shared per origin and sync-accessible from
+      the worker. Diagnosed empirically in the CDP harness:
+      messages arrived as null/empty objects.) Also landed:
+      `host_state_get/set` session KV in worker.js (native
+      stubs miss/no-op) — nosuta's EnginePortable rediscovers
+      its std.hot box handle through it, since handles are
+      huge incrementing values a 1..256 scan cannot find.
+      Verified: blooder blood test 850 + `scripts/parity.sh
+      --full` (template_data diff-clean gate green post-
+      commit), nosuta blood check/test 850, native smoke,
+      flutter analyze clean, `tool/web_smoke.mjs` PASS
+      (waiter layout lockstep + unavailable-fails-fast; node
+      has no OPFS sync handles). Real-Chrome CDP check:
+      Init/AppInit/LoginNip07 over OPFS, then
+      Emoji/SetPackFavorite reached the extension signer
+      (sign counter 1, valid BIP-340 signature verified
+      offline) — the call then fails at publish because the
+      wasm Net stack cannot reach the test relay (host
+      stub), not at signing. Remaining web gaps: direct Fs
+      writes from Blood code (toolchain), wasm Net/TLS to
+      real relays.
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions

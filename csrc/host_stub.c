@@ -105,4 +105,43 @@ int32_t host_is_web(void) {
     return 0;
 }
 
+// No session KV natively (see web/worker.js hostState): gets
+// always miss and sets are discarded. Web-only discovery
+// paths (engine portable state) treat a miss as "create".
+int64_t host_state_get(const uint8_t *key, size_t key_len, uint8_t *out,
+                       size_t out_cap) {
+    (void)key;
+    (void)key_len;
+    (void)out;
+    (void)out_cap;
+    return -1;
+}
+
+int32_t host_state_set(const uint8_t *key, size_t key_len,
+                       const uint8_t *value, size_t value_len) {
+    (void)key;
+    (void)key_len;
+    (void)value;
+    (void)value_len;
+    return 0;
+}
+
+// No page shim exists natively: reverse waits always time out
+// (web reverse_call on native test stacks maps this to the
+// usual "reverse call failed" error path).
+int64_t host_reverse_wait(int64_t id, const uint8_t *type, size_t type_len,
+                          const uint8_t *payload, size_t payload_len,
+                          uint8_t *out, size_t out_cap,
+                          int64_t timeout_ms) {
+    (void)id;
+    (void)type;
+    (void)type_len;
+    (void)payload;
+    (void)payload_len;
+    (void)out;
+    (void)out_cap;
+    (void)timeout_ms;
+    return -1;
+}
+
 #endif /* __wasm32__ */

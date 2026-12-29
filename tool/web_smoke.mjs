@@ -20,7 +20,7 @@ const blooderLayout = JSON.parse(readFileSync(new URL('../web/shared_ring_layout
 assert.deepEqual(blooderLayout, { controlBytes: 16, usedOffset: 0, frameHeaderBytes: 4 });
 
 // --- load worker.js factory --------------------------------------------------
-const sandbox = { console, WebAssembly, TextEncoder, TextDecoder, BigInt, crypto };
+const sandbox = { console, WebAssembly, TextEncoder, TextDecoder, BigInt, crypto, SharedArrayBuffer, Atomics, BroadcastChannel };
 vm.createContext(sandbox);
 vm.runInContext(readFileSync(new URL('../web/worker.js', import.meta.url), 'utf8'), sandbox, {
   filename: 'worker.js',
@@ -362,6 +362,23 @@ assert.deepEqual(messages, [], 'pump must not post');
   assert.equal(badOp.ok, false, 'unknown op reports failure');
   const badDb = jsDb.request(999, { op: 'exec', sql: 'SELECT 1', params: [] });
   assert.equal(badDb.ok, false, 'exec on unknown db id reports failure');
+}
+
+// --- reverse-call waiter ---------------------------------------------------
+// Layout lockstep with web/reverse_wait_layout.json. In node
+// there is no OPFS sync access handle, so prepare() reports
+// not-ready and waitFor fails fast with -1n (the browser path
+// is covered by the CDP harness, not this smoke).
+{
+  const internals = sandbox.__blooderWebInternals;
+  assert.equal(typeof internals.createReverseWaiter, 'function', 'worker.js must expose the reverse waiter');
+  const layout = JSON.parse(readFileSync(new URL('../web/reverse_wait_layout.json', import.meta.url), 'utf8'));
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.REVERSE_WAIT_LAYOUT)), layout, 'reverse wait layout lockstep');
+  const fakeMemory = { buffer: new ArrayBuffer(65536) };
+  const waiter = internals.createReverseWaiter(() => fakeMemory);
+  await waiter.prepare();
+  assert.equal(waiter.ready(), false, 'no OPFS sync access in node: waiter not ready');
+  assert.equal(waiter.waitFor(9n, 1000, 9, 1100, 12, 2000, 100, 100), -1n, 'unavailable waiter returns -1n');
 }
 
 console.log('web_smoke: PASS', wasmPath);

@@ -780,6 +780,170 @@ function createJsDb() {
   return { ensureSqlite, request };
 }
 
+// --- reverse-call waiter -----------------------------------------------------
+//
+// Web reverse calls (NIP-07 signing) cannot complete through a
+// later delivery: the handler runs synchronously inside one
+// gd_deliver and the reply only arrives afterwards. Instead the
+// Blood side posts the Push and then BLOCKS the worker thread
+// in host_reverse_wait polling an OPFS reply file: a page-side
+// companion script (web/nip07-shim.js, no Dart/bridge changes)
+// polls the OPFS request file, answers it through the browser
+// extension (window.nostr), and writes the reply file; the
+// waiter copies it out and the handler resumes — the same
+// synchronous semantics as native reverse_call. (SharedArrayBuffer
+// slots + BroadcastChannel were tried first; Chrome does not
+// deliver SAB-carrying BroadcastChannel messages worker<->page.
+// OPFS is shared per origin and works in both directions.)
+// File naming is locked by web/reverse_wait_layout.json
+// (asserted in tool/web_smoke.mjs). One reverse call is
+// outstanding at a time (delivery-driven single thread), slots
+// are keyed by reverse id modulo the slot count, and the
+// reverse id doubles as the request nonce so a grown-buffer
+// retry never re-signs.
+const REVERSE_WAIT_LAYOUT = {
+  slots: 4,
+  reqPrefix: "blooder-rev-req-",
+  respPrefix: "blooder-rev-resp-",
+};
+
+function createReverseWaiter(getMemory) {
+  const L = REVERSE_WAIT_LAYOUT;
+  let reqHandles = [];
+  let respHandles = [];
+  let ready = false;
+
+  async function prepare() {
+    try {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.storage ||
+        typeof navigator.storage.getDirectory !== "function" ||
+        typeof FileSystemSyncAccessHandle === "undefined"
+      ) {
+        return;
+      }
+      const dir = await navigator.storage.getDirectory();
+      const reqs = [];
+      const resps = [];
+      for (let i = 0; i < L.slots; i++) {
+        const rq = await dir.getFileHandle(L.reqPrefix + i + ".json", { create: true });
+        const rp = await dir.getFileHandle(L.respPrefix + i + ".json", { create: true });
+        reqs.push(await rq.createSyncAccessHandle());
+        resps.push(await rp.createSyncAccessHandle());
+      }
+      reqHandles = reqs;
+      respHandles = resps;
+      ready = true;
+    } catch (_) {
+      ready = false;
+    }
+  }
+
+  function b64encode(bytes) {
+    let bin = "";
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+
+  function b64decode(s) {
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  const scratch = (() => {
+    try {
+      return new Int32Array(new SharedArrayBuffer(4));
+    } catch (_) {
+      return null;
+    }
+  })();
+
+  function sleepSlice(ms) {
+    if (scratch) {
+      Atomics.wait(scratch, 0, 0, ms);
+    } else {
+      const end = Date.now() + ms;
+      while (Date.now() < end) { /* spin fallback */ }
+    }
+  }
+
+  function readReply(slot, nonce) {
+    const h = respHandles[slot];
+    const buf = new Uint8Array(4 * 1024 * 1024);
+    let n = 0;
+    try {
+      n = h.read(buf, { at: 0 });
+    } catch (_) {
+      return null;
+    }
+    if (!n) return null;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(buf.subarray(0, n)));
+      if (!parsed || parsed.nonce !== nonce) return null;
+      return b64decode(String(parsed.payloadB64 || ""));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Block until the page shim answers the reverse call with
+  // this id, copy the reply to outPtr, return its length as
+  // BigInt (i64 ABI). -2n = outCap too small (reply file stays
+  // for a grown retry), -1n = timeout/unavailable.
+  function waitFor(id, typePtr, typeLen, payloadPtr, payloadLen, outPtr, outCap, timeoutMs) {
+    if (!ready) return -1n;
+    const slot = (((Number(id) % L.slots) + L.slots) % L.slots);
+    const nonce = String(id);
+    // A previous attempt may have left the reply behind (the
+    // caller retries with a bigger buffer): consume it first
+    // without re-asking the shim.
+    const existing = readReply(slot, nonce);
+    if (!existing) {
+      const mem = () => new Uint8Array(getMemory().buffer);
+      const typeText = new TextDecoder().decode(
+        mem().subarray(Number(typePtr), Number(typePtr) + Number(typeLen)),
+      );
+      const payload = mem()
+        .subarray(Number(payloadPtr), Number(payloadPtr) + Number(payloadLen))
+        .slice();
+      const reqText = JSON.stringify({
+        nonce,
+        type: typeText,
+        payloadB64: b64encode(payload),
+      });
+      const reqBytes = new TextEncoder().encode(reqText);
+      const rq = reqHandles[slot];
+      rq.truncate(0);
+      rq.write(reqBytes, { at: 0 });
+      rq.flush();
+    }
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs));
+    for (;;) {
+      const reply = readReply(slot, nonce);
+      if (reply) {
+        if (reply.length > Number(outCap)) return -2n;
+        new Uint8Array(getMemory().buffer, Number(outPtr), reply.length).set(reply);
+        try {
+          respHandles[slot].truncate(0);
+          respHandles[slot].flush();
+        } catch (_) { /* stale reply is nonce-mismatched next time */ }
+        return BigInt(reply.length);
+      }
+      const remain = deadline - Date.now();
+      if (remain <= 0) return -1n;
+      sleepSlice(Math.min(remain, 10));
+    }
+  }
+
+  return { prepare, waitFor, ready: () => ready };
+}
+
 // --- host factory ----------------------------------------------------------
 
 /**
@@ -864,6 +1028,11 @@ function createBlooderHost(wasmSource, options = {}) {
   }
   const wasiFs = createWasiFs(fsStore, memory, () => fsSave(fsStore));
   const jsDb = createJsDb();
+  const reverseWaiter = createReverseWaiter(memory);
+  // Session-scoped string KV for the wasm side (e.g. std.hot
+  // box handles that must be rediscovered across gd_* calls).
+  // In-memory only: same lifetime as the boxes it locates.
+  const hostState = new Map();
 
   const env = {
     host_post(port, ptr, len) {
@@ -876,6 +1045,30 @@ function createBlooderHost(wasmSource, options = {}) {
     },
     host_is_web() {
       return 1;
+    },
+    // Session KV: returns byte count written (-1 absent, -2
+    // buffer too small). Key/value are raw byte strings.
+    host_state_get(keyPtr, keyLen, outPtr, outCap) {
+      const key = new TextDecoder().decode(view(Number(keyPtr), Number(keyLen)));
+      const v = hostState.get(key);
+      if (v === undefined) return -1n;
+      const bytes = new TextEncoder().encode(v);
+      if (bytes.length > Number(outCap)) return -2n;
+      view(Number(outPtr), bytes.length).set(bytes);
+      return BigInt(bytes.length);
+    },
+    host_state_set(keyPtr, keyLen, valPtr, valLen) {
+      const key = new TextDecoder().decode(view(Number(keyPtr), Number(keyLen)));
+      const val = new TextDecoder().decode(view(Number(valPtr), Number(valLen)));
+      hostState.set(key, val);
+      return 0;
+    },
+    // Block the delivery thread until the page shim answers a
+    // reverse call (see createReverseWaiter). Returns the reply
+    // byte count (BigInt, i64 ABI), -2n when outCap is too
+    // small, -1n on timeout/unavailable.
+    host_reverse_wait(id, typePtr, typeLen, payloadPtr, payloadLen, outPtr, outCap, timeoutMs) {
+      return reverseWaiter.waitFor(Number(id), Number(typePtr), Number(typeLen), Number(payloadPtr), Number(payloadLen), Number(outPtr), Number(outCap), Number(timeoutMs));
     },
     // JSON request/response against the JS SQLite host (see
     // createJsDb). Returns the response byte count written to
@@ -948,6 +1141,7 @@ function createBlooderHost(wasmSource, options = {}) {
       // smokes); DB requests then fail with typed errors instead
       // of breaking instantiation.
       await jsDb.ensureSqlite().catch(() => {});
+      await reverseWaiter.prepare();
       const mod =
         wasmSource instanceof WebAssembly.Module
           ? wasmSource
@@ -1000,7 +1194,7 @@ function createBlooderHost(wasmSource, options = {}) {
 // this classic script in a vm context and retrieves the factory).
 if (typeof globalThis !== 'undefined') {
   globalThis.__createBlooderHost = createBlooderHost;
-  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage, createJsDb };
+  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage, createJsDb, createReverseWaiter, REVERSE_WAIT_LAYOUT };
 }
 
 // --- classic worker bootstrap ---------------------------------------------

@@ -787,6 +787,170 @@ function createJsDb() {
   return { ensureSqlite, request };
 }
 
+// --- reverse-call waiter -----------------------------------------------------
+//
+// Web reverse calls (NIP-07 signing) cannot complete through a
+// later delivery: the handler runs synchronously inside one
+// gd_deliver and the reply only arrives afterwards. Instead the
+// Blood side posts the Push and then BLOCKS the worker thread
+// in host_reverse_wait polling an OPFS reply file: a page-side
+// companion script (web/nip07-shim.js, no Dart/bridge changes)
+// polls the OPFS request file, answers it through the browser
+// extension (window.nostr), and writes the reply file; the
+// waiter copies it out and the handler resumes — the same
+// synchronous semantics as native reverse_call. (SharedArrayBuffer
+// slots + BroadcastChannel were tried first; Chrome does not
+// deliver SAB-carrying BroadcastChannel messages worker<->page.
+// OPFS is shared per origin and works in both directions.)
+// File naming is locked by web/reverse_wait_layout.json
+// (asserted in tool/web_smoke.mjs). One reverse call is
+// outstanding at a time (delivery-driven single thread), slots
+// are keyed by reverse id modulo the slot count, and the
+// reverse id doubles as the request nonce so a grown-buffer
+// retry never re-signs.
+const REVERSE_WAIT_LAYOUT = {
+  slots: 4,
+  reqPrefix: "blooder-rev-req-",
+  respPrefix: "blooder-rev-resp-",
+};
+
+function createReverseWaiter(getMemory) {
+  const L = REVERSE_WAIT_LAYOUT;
+  let reqHandles = [];
+  let respHandles = [];
+  let ready = false;
+
+  async function prepare() {
+    try {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.storage ||
+        typeof navigator.storage.getDirectory !== "function" ||
+        typeof FileSystemSyncAccessHandle === "undefined"
+      ) {
+        return;
+      }
+      const dir = await navigator.storage.getDirectory();
+      const reqs = [];
+      const resps = [];
+      for (let i = 0; i < L.slots; i++) {
+        const rq = await dir.getFileHandle(L.reqPrefix + i + ".json", { create: true });
+        const rp = await dir.getFileHandle(L.respPrefix + i + ".json", { create: true });
+        reqs.push(await rq.createSyncAccessHandle());
+        resps.push(await rp.createSyncAccessHandle());
+      }
+      reqHandles = reqs;
+      respHandles = resps;
+      ready = true;
+    } catch (_) {
+      ready = false;
+    }
+  }
+
+  function b64encode(bytes) {
+    let bin = "";
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+
+  function b64decode(s) {
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  const scratch = (() => {
+    try {
+      return new Int32Array(new SharedArrayBuffer(4));
+    } catch (_) {
+      return null;
+    }
+  })();
+
+  function sleepSlice(ms) {
+    if (scratch) {
+      Atomics.wait(scratch, 0, 0, ms);
+    } else {
+      const end = Date.now() + ms;
+      while (Date.now() < end) { /* spin fallback */ }
+    }
+  }
+
+  function readReply(slot, nonce) {
+    const h = respHandles[slot];
+    const buf = new Uint8Array(4 * 1024 * 1024);
+    let n = 0;
+    try {
+      n = h.read(buf, { at: 0 });
+    } catch (_) {
+      return null;
+    }
+    if (!n) return null;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(buf.subarray(0, n)));
+      if (!parsed || parsed.nonce !== nonce) return null;
+      return b64decode(String(parsed.payloadB64 || ""));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Block until the page shim answers the reverse call with
+  // this id, copy the reply to outPtr, return its length as
+  // BigInt (i64 ABI). -2n = outCap too small (reply file stays
+  // for a grown retry), -1n = timeout/unavailable.
+  function waitFor(id, typePtr, typeLen, payloadPtr, payloadLen, outPtr, outCap, timeoutMs) {
+    if (!ready) return -1n;
+    const slot = (((Number(id) % L.slots) + L.slots) % L.slots);
+    const nonce = String(id);
+    // A previous attempt may have left the reply behind (the
+    // caller retries with a bigger buffer): consume it first
+    // without re-asking the shim.
+    const existing = readReply(slot, nonce);
+    if (!existing) {
+      const mem = () => new Uint8Array(getMemory().buffer);
+      const typeText = new TextDecoder().decode(
+        mem().subarray(Number(typePtr), Number(typePtr) + Number(typeLen)),
+      );
+      const payload = mem()
+        .subarray(Number(payloadPtr), Number(payloadPtr) + Number(payloadLen))
+        .slice();
+      const reqText = JSON.stringify({
+        nonce,
+        type: typeText,
+        payloadB64: b64encode(payload),
+      });
+      const reqBytes = new TextEncoder().encode(reqText);
+      const rq = reqHandles[slot];
+      rq.truncate(0);
+      rq.write(reqBytes, { at: 0 });
+      rq.flush();
+    }
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs));
+    for (;;) {
+      const reply = readReply(slot, nonce);
+      if (reply) {
+        if (reply.length > Number(outCap)) return -2n;
+        new Uint8Array(getMemory().buffer, Number(outPtr), reply.length).set(reply);
+        try {
+          respHandles[slot].truncate(0);
+          respHandles[slot].flush();
+        } catch (_) { /* stale reply is nonce-mismatched next time */ }
+        return BigInt(reply.length);
+      }
+      const remain = deadline - Date.now();
+      if (remain <= 0) return -1n;
+      sleepSlice(Math.min(remain, 10));
+    }
+  }
+
+  return { prepare, waitFor, ready: () => ready };
+}
+
 // --- host factory ----------------------------------------------------------
 
 /**
@@ -871,6 +1035,11 @@ function createBlooderHost(wasmSource, options = {}) {
   }
   const wasiFs = createWasiFs(fsStore, memory, () => fsSave(fsStore));
   const jsDb = createJsDb();
+  const reverseWaiter = createReverseWaiter(memory);
+  // Session-scoped string KV for the wasm side (e.g. std.hot
+  // box handles that must be rediscovered across gd_* calls).
+  // In-memory only: same lifetime as the boxes it locates.
+  const hostState = new Map();
 
   const env = {
     host_post(port, ptr, len) {
@@ -883,6 +1052,30 @@ function createBlooderHost(wasmSource, options = {}) {
     },
     host_is_web() {
       return 1;
+    },
+    // Session KV: returns byte count written (-1 absent, -2
+    // buffer too small). Key/value are raw byte strings.
+    host_state_get(keyPtr, keyLen, outPtr, outCap) {
+      const key = new TextDecoder().decode(view(Number(keyPtr), Number(keyLen)));
+      const v = hostState.get(key);
+      if (v === undefined) return -1n;
+      const bytes = new TextEncoder().encode(v);
+      if (bytes.length > Number(outCap)) return -2n;
+      view(Number(outPtr), bytes.length).set(bytes);
+      return BigInt(bytes.length);
+    },
+    host_state_set(keyPtr, keyLen, valPtr, valLen) {
+      const key = new TextDecoder().decode(view(Number(keyPtr), Number(keyLen)));
+      const val = new TextDecoder().decode(view(Number(valPtr), Number(valLen)));
+      hostState.set(key, val);
+      return 0;
+    },
+    // Block the delivery thread until the page shim answers a
+    // reverse call (see createReverseWaiter). Returns the reply
+    // byte count (BigInt, i64 ABI), -2n when outCap is too
+    // small, -1n on timeout/unavailable.
+    host_reverse_wait(id, typePtr, typeLen, payloadPtr, payloadLen, outPtr, outCap, timeoutMs) {
+      return reverseWaiter.waitFor(Number(id), Number(typePtr), Number(typeLen), Number(payloadPtr), Number(payloadLen), Number(outPtr), Number(outCap), Number(timeoutMs));
     },
     // JSON request/response against the JS SQLite host (see
     // createJsDb). Returns the response byte count written to
@@ -955,6 +1148,7 @@ function createBlooderHost(wasmSource, options = {}) {
       // smokes); DB requests then fail with typed errors instead
       // of breaking instantiation.
       await jsDb.ensureSqlite().catch(() => {});
+      await reverseWaiter.prepare();
       const mod =
         wasmSource instanceof WebAssembly.Module
           ? wasmSource
@@ -1007,7 +1201,7 @@ function createBlooderHost(wasmSource, options = {}) {
 // this classic script in a vm context and retrieves the factory).
 if (typeof globalThis !== 'undefined') {
   globalThis.__createBlooderHost = createBlooderHost;
-  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage, createJsDb };
+  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage, createJsDb, createReverseWaiter, REVERSE_WAIT_LAYOUT };
 }
 
 // --- classic worker bootstrap ---------------------------------------------
@@ -1046,6 +1240,201 @@ if (
   // bridge additionally waits for the startup Done before sending
   // its first (Init) request.
 }
+"#
+}
+
+/// web/nip07-shim.js contents (the page-side NIP-07 bridge for
+/// blocking web reverse calls), copied into a project's web/
+/// directory by `blooder prepare` / `blooder web`.
+pub fn nip07_shim_js() -> str {
+    r#"// blooder NIP-07 page shim (browser main world).
+//
+// Include from the app page (web/index.html):
+//   <script src="nip07-shim.js"></script>
+//
+// Why this exists: the blooder web worker cannot wait for a
+// reverse reply delivered later (delivery-driven dispatch),
+// and window.nostr is only reachable from the page. Instead
+// the worker, inside host_reverse_wait, writes the request
+// {nonce, type, payloadB64} into an OPFS file and polls the
+// matching reply file; this shim polls the OPFS request
+// files, answers through the browser extension (window.nostr
+// signEvent / nip44Encrypt / nip44Decrypt), writes
+// {nonce, payloadB64} to the reply file, and truncates the
+// request. No Dart bridge involvement: the Dart-side signer
+// must NOT also be installed, or the user would be prompted
+// twice. (SharedArrayBuffer + BroadcastChannel was tried
+// first; Chrome does not deliver SAB-carrying channel
+// messages between worker and page. OPFS is shared per
+// origin and sync-accessible from the worker.)
+//
+// Protocol (web/reverse_wait_layout.json, lockstep with
+// worker.js): slot = reverse id modulo slots; request file
+// blooder-rev-req-<slot>.json, reply file
+// blooder-rev-resp-<slot>.json; the reverse id is the nonce,
+// so a grown-buffer retry on the worker side never re-asks.
+//
+// Requires a secure context (OPFS). Without window.nostr (or
+// on any failure) the reply payload is empty, which the Blood
+// side maps to its usual honest "extension returned no
+// event" failure.
+(function () {
+  "use strict";
+  var LAYOUT = {
+    slots: 4,
+    reqPrefix: "blooder-rev-req-",
+    respPrefix: "blooder-rev-resp-",
+  };
+
+  function readVarint(buf, pos) {
+    var value = 0;
+    var shift = 0;
+    for (;;) {
+      var b = buf[pos++];
+      value |= (b & 0x7f) << shift;
+      if (!(b & 0x80)) break;
+      shift += 7;
+    }
+    return [value >>> 0, pos];
+  }
+
+  function parseFields(buf) {
+    var out = new Map();
+    var pos = 0;
+    while (pos < buf.length) {
+      var tag = readVarint(buf, pos);
+      pos = tag[1];
+      var field = tag[0] >>> 3;
+      var wire = tag[0] & 7;
+      if (wire === 0) {
+        var nv = readVarint(buf, pos);
+        out.set(field, nv[0]);
+        pos = nv[1];
+      } else if (wire === 2) {
+        var len = readVarint(buf, pos);
+        pos = len[1];
+        out.set(field, buf.subarray(pos, pos + len[0]));
+        pos += len[0];
+      } else {
+        break;
+      }
+    }
+    return out;
+  }
+
+  function varintBytes(v) {
+    var out = [];
+    var x = v >>> 0;
+    do {
+      var b = x & 0x7f;
+      x >>>= 7;
+      if (x) b |= 0x80;
+      out.push(b);
+    } while (x);
+    return out;
+  }
+
+  function encodeReply(text) {
+    var payload = new TextEncoder().encode(text);
+    var head = [0x0a].concat(varintBytes(payload.length));
+    var out = new Uint8Array(head.length + payload.length);
+    out.set(head, 0);
+    out.set(payload, head.length);
+    return out;
+  }
+
+  function fieldStr(fields, n) {
+    var v = fields.get(n);
+    return v ? new TextDecoder().decode(v) : "";
+  }
+
+  function b64encode(bytes) {
+    var bin = "";
+    var CHUNK = 8192;
+    for (var i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+
+  function b64decode(s) {
+    var bin = atob(s);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function handleRequest(pushType, payload) {
+    var empty = new Uint8Array(0);
+    try {
+      var nostr = window.nostr;
+      if (!nostr) return empty;
+      var f = parseFields(payload);
+      if (pushType.endsWith("/SignEvent")) {
+        var event = JSON.parse(fieldStr(f, 1));
+        var signed = await nostr.signEvent(event);
+        return encodeReply(JSON.stringify(signed));
+      }
+      if (pushType.endsWith("/Nip44Encrypt")) {
+        var ct = await nostr.nip44Encrypt(fieldStr(f, 2), fieldStr(f, 1));
+        return encodeReply(String(ct));
+      }
+      if (pushType.endsWith("/Nip44Decrypt")) {
+        var pt = await nostr.nip44Decrypt(fieldStr(f, 2), fieldStr(f, 1));
+        return encodeReply(String(pt));
+      }
+      return empty;
+    } catch (_) {
+      return empty;
+    }
+  }
+
+  (async function () {
+    var dir;
+    try {
+      dir = await navigator.storage.getDirectory();
+    } catch (_) {
+      return;
+    }
+    var seen = new Set();
+    setInterval(async function () {
+      for (var slot = 0; slot < LAYOUT.slots; slot++) {
+        var reqText;
+        try {
+          var rq = await dir.getFileHandle(LAYOUT.reqPrefix + slot + ".json");
+          var rf = await rq.getFile();
+          if (rf.size === 0) continue;
+          reqText = await rf.text();
+        } catch (_) {
+          continue;
+        }
+        var req;
+        try {
+          req = JSON.parse(reqText);
+        } catch (_) {
+          continue;
+        }
+        var key = slot + ":" + req.nonce;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (seen.size > 1024) seen.clear();
+        var reply = await handleRequest(req.type, b64decode(String(req.payloadB64 || "")));
+        try {
+          var rp = await dir.getFileHandle(LAYOUT.respPrefix + slot + ".json", { create: true });
+          var w = await rp.createWritable();
+          await w.write(JSON.stringify({ nonce: req.nonce, payloadB64: b64encode(reply) }));
+          await w.close();
+        } catch (_) { /* worker side times out honestly */ }
+        try {
+          var rq2 = await dir.getFileHandle(LAYOUT.reqPrefix + slot + ".json");
+          var rw = await rq2.createWritable();
+          await rw.write("");
+          await rw.close();
+        } catch (_) { /* seen-set guards re-reads */ }
+      }
+    }, 25);
+  })();
+})();
 "#
 }
 
