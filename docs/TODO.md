@@ -334,9 +334,15 @@ codegen second, CLI rewrite last, web last.
       (at,id) merge). Channel writers ledger stays 501 —
       concord.client lacks the session ops and the
       writers-send path is a future concord-blood slice.
-      Remaining honest 501s: LoginNip07,
-      Channel writers ledger, Message
-      AllHistory/ThreadReplies/RawEvent, Sync Run/Stop.
+      Slice 22: Message ThreadReplies + RawEvent real
+      (thread scan composed over query_scopes cached-rumor
+      rows with delete/expiry filtering; RawEvent via the
+      store RumorLookup index). Remaining honest 501s:
+      LoginNip07 (reverse signer + web decision), Sync
+      Run/Stop (needs a persistent-Pool loop design: Dart
+      awaits Run expecting immediacy, so no blocking
+      handler loop; see nosuta inventory slice 22 note),
+      Channel writers ledger (upstream-blocked).
       Remaining Step 3: per-service handler
       ports against `concord.client`, account restore + the full
       entrypoint port, and the still-open web decisions
