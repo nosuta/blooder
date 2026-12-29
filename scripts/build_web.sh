@@ -41,7 +41,7 @@ const { readFileSync } = require("fs");
 const file = process.argv[1];
 WebAssembly.compile(readFileSync(file)).then((mod) => {
   const allowed = new Set([
-    "host_post", "host_now_ms",
+    "host_post", "host_now_ms", "host_db_request", "host_is_web",
     "Dart_InitializeApiDL", "GoDart_PostPointerAddress", "GoDart_CloseNativePort",
     "Blooder_FreeBytesContainer", "Blooder_AllocContainer", "Blooder_RpcEnqueue",
     "Blooder_EnqueueDone", "Blooder_EnqueueSpawn", "Blooder_JobPeek", "Blooder_JobCopy", "Blooder_JobPop",

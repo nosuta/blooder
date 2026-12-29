@@ -94,26 +94,108 @@ pub fn write_version_dart(root: str) -> bool needs { std.sys.Fs, std.sys.Process
 /// Copies the embedded worker.js into web/, preserving a
 /// customised host file the way blooder does (current template lands
 /// beside it as worker.js.blooder with a note).
-pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+pub fn ensure_web_assets(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let web_dir = join_path(root, "web")
     if !is_dir(web_dir) {
         return true
     }
     let target = join_path(web_dir, "worker.js")
     let embedded = worker_js()
-    match read_text_opt(target) {
+    let worker_ok: bool = match read_text_opt(target) {
         .Some(existing) => {
             if existing == embedded {
-                return true
+                true
+            } else if !write_text_file("${target}.blooder", embedded) {
+                false
+            } else {
+                err_line("  note: web/worker.js is customised; the current blooder template is in web/worker.js.blooder")
+                true
             }
-            if !write_text_file("${target}.blooder", embedded) {
-                return false
-            }
-            err_line("  note: web/worker.js is customised; the current blooder template is in web/worker.js.blooder")
-            true
         }
         .None => write_text_file(target, embedded),
     }
+    if !worker_ok {
+        return false
+    }
+    ensure_sqlite_assets(web_dir)
+}
+
+/// SQLite JS/Wasm distribution (official build with the OPFS
+/// VFS), pinned like godash's web assets: worker.js loads
+/// sqlite3.js from its own directory and the module loads the
+/// adjacent sqlite3.wasm. Downloaded on first web build when
+/// missing (network required once), then patched in place.
+const SqliteWasmUrl: str = "https://sqlite.org/2026/sqlite-wasm-3530300.zip"
+
+fn copy_sqlite_file(src_dir: str, dst_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read(join_path(src_dir.clone(), name.clone())) catch {
+        _ => return false,
+    }
+    let _written: () = std.sys.Fs.write(join_path(dst_dir.clone(), name.clone()), bytes.clone()) catch {
+        _ => return false,
+    }
+    true
+}
+
+fn download_sqlite_assets(web_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let scratch = join_path(web_dir.clone(), ".sqlite-dl")
+    mkdir_p(scratch.clone())
+    let zip_path = join_path(scratch.clone(), "sqlite-wasm.zip")
+    if !run_task("Download SQLite wasm distribution", "curl", ["-L".clone(), "-o".clone(), zip_path.clone(), SqliteWasmUrl.clone()], web_dir.clone()) {
+        return false
+    }
+    if !run_task("Unpack SQLite wasm distribution", "unzip", ["-o".clone(), zip_path.clone(), "-d".clone(), scratch.clone()], web_dir.clone()) {
+        return false
+    }
+    let src_dir = join_path(scratch.clone(), "sqlite-wasm-3530300/jswasm")
+    let ok = copy_sqlite_file(src_dir.clone(), web_dir.clone(), "sqlite3.js".clone())
+        && copy_sqlite_file(src_dir.clone(), web_dir.clone(), "sqlite3.wasm".clone())
+        && copy_sqlite_file(src_dir.clone(), web_dir.clone(), "sqlite3-opfs-async-proxy.js".clone())
+    let _cleaned: bool = run_task("Clean SQLite download scratch", "rm", ["-rf".clone(), scratch.clone()], web_dir.clone())
+    ok
+}
+
+/// Applies godash's OPFS quota workaround to the downloaded
+/// async proxy: Chromium does not count writes through a
+/// FileSystemSyncAccessHandle in its persisted usage file, but
+/// removeEntry() subtracts the deleted size anyway — repeated
+/// journal deletes drive the saved usage negative (~2^32 after
+/// restart). Truncating to zero before removeEntry makes the
+/// subtraction a no-op. Idempotent via the marker comment; a
+/// missing anchor fails the build so an upstream layout change
+/// is reviewed instead of silently losing the workaround.
+fn patch_sqlite_proxy(proxy_path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = match read_text_opt(proxy_path.clone()) {
+        .Some(t) => t.clone(),
+        .None => return true,
+    }
+    if text.contains("opfs-truncate-before-removeEntry") {
+        return true
+    }
+    let patched = text
+        .replace("await fh.dirHandle.removeEntry(fh.filenamePart)", "await deleteEntry(fh.dirHandle, fh.filenamePart)")
+        .replace("await hDir.removeEntry(filenamePart, {recursive})", "await deleteEntry(hDir, filenamePart, recursive)")
+        .replace("await hDir.removeEntry(filenamePart);", "await deleteEntry(hDir, filenamePart);")
+    let anchor = "  const closeSyncHandleNoThrow = async (fh)=>{\n    try{await closeSyncHandle(fh)}\n    catch(e){\n      warn(\"closeSyncHandleNoThrow() ignoring:\",e,fh);\n    }\n  };"
+    if !patched.contains(anchor) {
+        err_line("blooder: sqlite3-opfs-async-proxy.js patch anchor not found (upstream layout changed; review the OPFS delete workaround)")
+        return false
+    }
+    let helper = "  // opfs-truncate-before-removeEntry\n  const deleteEntry = async (hDir, filenamePart, recursive = false) => {\n    let sah;\n    try {\n      const hFile = await hDir.getFileHandle(filenamePart);\n      sah = await hFile.createSyncAccessHandle();\n      sah.truncate(0);\n      await sah.flush();\n    } catch (e) {\n    } finally {\n      try { sah?.close(); } catch (e) {}\n    }\n    return hDir.removeEntry(filenamePart, {recursive});\n  };\n"
+    write_text_file(proxy_path.clone(), patched.replace(anchor.clone(), "${anchor}\n${helper}"))
+}
+
+/// Ensures sqlite3.js/sqlite3.wasm/sqlite3-opfs-async-proxy.js
+/// sit beside worker.js (downloaded when missing, proxy always
+/// patch-checked).
+pub fn ensure_sqlite_assets(web_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let js_path = join_path(web_dir.clone(), "sqlite3.js")
+    if !is_file(js_path.clone()) {
+        if !download_sqlite_assets(web_dir.clone()) {
+            return false
+        }
+    }
+    patch_sqlite_proxy(join_path(web_dir.clone(), "sqlite3-opfs-async-proxy.js"))
 }
 
 /// `flutter create` for any missing platform directory (no-op for

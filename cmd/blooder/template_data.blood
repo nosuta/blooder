@@ -570,6 +570,223 @@ function createWasiFs(store, getMemory, onFlush) {
   return { env, flush: onFlush };
 }
 
+// --- JS SQLite host ----------------------------------------------------------
+//
+// The Blood wasm backend talks to SQLite through the host_db_request
+// import (JSON request/response, see concord-blood's JsDb layer)
+// instead of bsqlite's C file VFS: on wasm32-unknown-unknown the
+// Blood runtime's libc write path never reaches the host, so a
+// file-backed bsqlite cannot open its database (web Init fails).
+// The official SQLite JS/Wasm build (sqlite3.js + sqlite3.wasm +
+// sqlite3-opfs-async-proxy.js, downloaded next to worker.js by
+// `blooder lib web` / `blooder web` — the godash distribution)
+// provides the OPFS VFS; connections are cached per path for the
+// worker's lifetime (sync access handle held, reload conflicts
+// absorbed by open retry, mirroring godash's go-wasmsqlite).
+// When the assets or OPFS are unavailable (node smokes), every
+// request fails with a typed error response and the app stays
+// fail-closed exactly as before.
+function createJsDb() {
+  let sqliteMod = null;
+  let sqlitePromise = null;
+  let sqliteErr = null;
+  const byPath = new Map(); // path -> {id, db, refs}
+  const byId = new Map(); // id -> entry
+  let nextId = 1;
+
+  async function ensureSqlite() {
+    if (sqliteMod) return sqliteMod;
+    if (sqliteErr) throw sqliteErr;
+    if (!sqlitePromise) {
+      sqlitePromise = (async () => {
+        if (typeof importScripts !== "function") {
+          throw new Error("sqlite3.js unavailable (no importScripts)");
+        }
+        const base =
+          typeof self !== "undefined" && self.location && self.location.href
+            ? new URL(".", self.location.href).href
+            : "";
+        importScripts(new URL("sqlite3.js", base).href);
+        const init = globalThis.sqlite3InitModule;
+        if (typeof init !== "function") {
+          throw new Error("sqlite3InitModule missing (sqlite3.js not loaded)");
+        }
+        sqliteMod = await init({ locateFile: (f) => new URL(f, base).href });
+        return sqliteMod;
+      })().catch((e) => {
+        sqliteErr = e;
+        throw e;
+      });
+    }
+    return sqlitePromise;
+  }
+
+  function busyWait(ms) {
+    const end = Date.now() + ms;
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    } catch (_) {
+      while (Date.now() < end) { /* spin */ }
+    }
+  }
+
+  function openOpfs(path) {
+    const OpfsDb = sqliteMod && sqliteMod.oo1 && sqliteMod.oo1.OpfsDb;
+    if (!OpfsDb) throw new Error("OPFS VFS unavailable in sqlite3 build");
+    let lastErr;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        return new OpfsDb(path, "c");
+      } catch (e) {
+        lastErr = e;
+        busyWait(100);
+      }
+    }
+    throw lastErr;
+  }
+
+  function openConn(path) {
+    const cached = byPath.get(path);
+    if (cached) {
+      cached.refs++;
+      return cached;
+    }
+    const db = openOpfs(path);
+    db.exec({
+      sql: "PRAGMA journal_mode=TRUNCATE; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+    });
+    const entry = { id: nextId++, db, refs: 1 };
+    byPath.set(path, entry);
+    byId.set(entry.id, entry);
+    return entry;
+  }
+
+  function encodeVal(v) {
+    if (v === null || v === undefined) return { t: "null" };
+    if (typeof v === "boolean") return { t: "bool", v };
+    if (typeof v === "bigint") return { t: "int", v: v.toString() };
+    if (typeof v === "number") {
+      if (Number.isInteger(v) && Math.abs(v) <= 9007199254740991) {
+        return { t: "int", v: String(Math.trunc(v)) };
+      }
+      return { t: "float", v };
+    }
+    if (typeof v === "string") return { t: "text", v };
+    if (v instanceof Uint8Array) return { t: "blob", v: b64encode(v) };
+    if (ArrayBuffer.isView(v)) {
+      return { t: "blob", v: b64encode(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) };
+    }
+    return { t: "text", v: String(v) };
+  }
+
+  function b64encode(bytes) {
+    let bin = "";
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+
+  function b64decode(s) {
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function decodeParam(p) {
+    if (!p || typeof p !== "object") return null;
+    switch (p.t) {
+      case "null": return null;
+      case "bool": return p.v ? 1 : 0;
+      case "int": return BigInt(p.v);
+      case "float": return Number(p.v);
+      case "text": return String(p.v);
+      case "blob": return b64decode(String(p.v));
+      default: return null;
+    }
+  }
+
+  function errInfo(e) {
+    let code = 1;
+    if (e && typeof e.resultCode === "number") code = e.resultCode;
+    else if (e && typeof e.code === "number") code = e.code;
+    return { code, error: String((e && e.message) || e) };
+  }
+
+  function lastRowidOf(db) {
+    const stmt = db.prepare("SELECT last_insert_rowid() AS id;");
+    try {
+      if (!stmt.step()) return 0;
+      const v = stmt.get(0);
+      return typeof v === "bigint" ? v.toString() : String(Math.trunc(Number(v) || 0));
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  function runOp(db, sql, params, collectRows) {
+    const before = db.changes();
+    const stmt = db.prepare(sql);
+    try {
+      if (params.length) stmt.bind(params.map(decodeParam));
+      const columns = collectRows ? stmt.getColumnNames([]) : [];
+      const rows = [];
+      let more = false;
+      do {
+        more = stmt.step();
+        if (more && collectRows) rows.push(stmt.get([]).map(encodeVal));
+      } while (more);
+      return {
+        ok: true,
+        columns,
+        rows,
+        changes: db.changes() - before,
+        lastRowid: lastRowidOf(db),
+      };
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  function request(dbId, req) {
+    try {
+      if (!req || typeof req !== "object") throw new Error("bad request");
+      switch (req.op) {
+        case "open": {
+          if (!sqliteMod) throw new Error("sqlite not initialized: " + String((sqliteErr && sqliteErr.message) || "assets missing"));
+          const entry = openConn(String(req.path));
+          return { ok: true, db: entry.id };
+        }
+        case "close": {
+          const entry = byId.get(Number(dbId));
+          if (entry) entry.refs = Math.max(0, entry.refs - 1);
+          return { ok: true };
+        }
+        case "exec_script": {
+          const entry = byId.get(Number(dbId));
+          if (!entry) throw new Error("unknown db id");
+          entry.db.exec({ sql: String(req.sql) });
+          return { ok: true, changes: entry.db.changes(), lastRowid: lastRowidOf(entry.db) };
+        }
+        case "exec":
+        case "query": {
+          const entry = byId.get(Number(dbId));
+          if (!entry) throw new Error("unknown db id");
+          return runOp(entry.db, String(req.sql), Array.isArray(req.params) ? req.params : [], req.op === "query");
+        }
+        default:
+          throw new Error("unknown op: " + String(req.op));
+      }
+    } catch (e) {
+      return { ok: false, ...errInfo(e) };
+    }
+  }
+
+  return { ensureSqlite, request };
+}
+
 // --- host factory ----------------------------------------------------------
 
 /**
@@ -653,6 +870,7 @@ function createBlooderHost(wasmSource, options = {}) {
     }
   }
   const wasiFs = createWasiFs(fsStore, memory, () => fsSave(fsStore));
+  const jsDb = createJsDb();
 
   const env = {
     host_post(port, ptr, len) {
@@ -662,6 +880,26 @@ function createBlooderHost(wasmSource, options = {}) {
     },
     host_now_ms() {
       return BigInt(Math.trunc(nowMs()));
+    },
+    host_is_web() {
+      return 1;
+    },
+    // JSON request/response against the JS SQLite host (see
+    // createJsDb). Returns the response byte count written to
+    // outPtr, -2 when outCap is too small (caller grows and
+    // retries), or -1 on a transport-level failure.
+    host_db_request(dbId, reqPtr, reqLen, outPtr, outCap) {
+      let resp;
+      try {
+        const reqText = new TextDecoder().decode(view(Number(reqPtr), Number(reqLen)));
+        resp = jsDb.request(Number(dbId), JSON.parse(reqText));
+      } catch (e) {
+        resp = { ok: false, code: 1, error: String((e && e.message) || e) };
+      }
+      const bytes = new TextEncoder().encode(JSON.stringify(resp));
+      if (bytes.length > Number(outCap)) return -2n;
+      view(Number(outPtr), bytes.length).set(bytes);
+      return BigInt(bytes.length);
     },
   };
   for (const [name, fn] of Object.entries(wasiFs.env)) {
@@ -713,6 +951,10 @@ function createBlooderHost(wasmSource, options = {}) {
     },
     async init() {
       await prepareFs();
+      // Best-effort: assets may be absent (bare runtime, node
+      // smokes); DB requests then fail with typed errors instead
+      // of breaking instantiation.
+      await jsDb.ensureSqlite().catch(() => {});
       const mod =
         wasmSource instanceof WebAssembly.Module
           ? wasmSource
@@ -765,7 +1007,7 @@ function createBlooderHost(wasmSource, options = {}) {
 // this classic script in a vm context and retrieves the factory).
 if (typeof globalThis !== 'undefined') {
   globalThis.__createBlooderHost = createBlooderHost;
-  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage };
+  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage, createJsDb };
 }
 
 // --- classic worker bootstrap ---------------------------------------------

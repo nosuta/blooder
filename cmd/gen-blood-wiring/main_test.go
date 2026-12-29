@@ -178,3 +178,28 @@ func TestWiringProvidesReverseSignerLayerWhenPresent(t *testing.T) {
 		}
 	}
 }
+
+func TestWiringProvidesJsDbHostWhenReferenced(t *testing.T) {
+	root := writeFixtureProject(t)
+	if err := os.MkdirAll(filepath.Join(root, "rpc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "rpc", "entrypoint.blood")
+	if err := os.WriteFile(path, []byte("namespace blooderapp.rpc\n\npub layer EntryPointLive: blooder.rpc.EntryPoint {\n    fn open(db_path: str, key: str) -> bool {\n        provide { concord.store.JsDb(db_path.clone()), concord.store.Sqlite } {\n            true\n        }\n    }\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(root); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for _, rel := range []string{"main.blood", "main_js.blood"} {
+		content, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"concord.store.JsDbHostSys", "concord.store.JsDbHostLive"} {
+			if !strings.Contains(string(content), want) {
+				t.Errorf("%s missing %q:\n%s", rel, want, content)
+			}
+		}
+	}
+}

@@ -340,4 +340,28 @@ assert.deepEqual(messages, [], 'pump must not post');
   assert.ok(restored.dirs.has('dir'), 'image keeps dirs');
 }
 
+// --- JS SQLite host -----------------------------------------------------
+// No sqlite3 assets/importScripts in the node vm: initialization
+// fails soft (cached), DB requests return typed error responses,
+// and the bare-runtime protocol above is unaffected.
+{
+  const internals = sandbox.__blooderWebInternals;
+  assert.equal(typeof internals.createJsDb, 'function', 'worker.js must expose the JS SQLite host');
+  const jsDb = internals.createJsDb();
+  let initFailed = false;
+  try {
+    await jsDb.ensureSqlite();
+  } catch (_) {
+    initFailed = true;
+  }
+  assert.ok(initFailed, 'sqlite init fails soft without assets/importScripts');
+  const openResp = jsDb.request(0, { op: 'open', path: '/test.db' });
+  assert.equal(openResp.ok, false, 'open without sqlite reports failure');
+  assert.equal(typeof openResp.error, 'string', 'open failure carries an error message');
+  const badOp = jsDb.request(1, { op: 'bogus' });
+  assert.equal(badOp.ok, false, 'unknown op reports failure');
+  const badDb = jsDb.request(999, { op: 'exec', sql: 'SELECT 1', params: [] });
+  assert.equal(badDb.ok, false, 'exec on unknown db id reports failure');
+}
+
 console.log('web_smoke: PASS', wasmPath);

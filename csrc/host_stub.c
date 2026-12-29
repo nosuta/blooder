@@ -88,4 +88,21 @@ __attribute__((weak)) uint64_t host_now_ms(void) {
     return (uint64_t)stub_now_ms;
 }
 
+// JS SQLite host (web/worker.js createJsDb): natively there is
+// no JS database, so requests fail (the Blood JsDb layer maps
+// -1 to sql.Error) and host_is_web reports the native side of
+// the AppStoreLive branch. Requests are logged like posts so
+// tests can assert the JSON protocol shape.
+int64_t host_db_request(int32_t db, const uint8_t *req, size_t req_len,
+                        uint8_t *out, size_t out_cap) {
+    (void)out;
+    (void)out_cap;
+    log_frame((int64_t)db, req, req_len);
+    return -1;
+}
+
+int32_t host_is_web(void) {
+    return 0;
+}
+
 #endif /* __wasm32__ */

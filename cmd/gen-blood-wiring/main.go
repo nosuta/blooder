@@ -49,6 +49,7 @@ type project struct {
 	packageBlood   string // raw package.blood content
 	hasBackgroundLoop bool // rpc/entrypoint.blood implements BackgroundLoop
 	reverseSignerLayer string // rpc/*.blood layer implementing nostr.ReverseSigner, "" if none
+	hasJsDbHost        bool // rpc/*.blood references concord.store.JsDb (web store branch)
 }
 
 func main() {
@@ -130,9 +131,11 @@ func scanProject(root string) (*project, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m := reverseSignerRe.FindSubmatch(content); m != nil {
+		if m := reverseSignerRe.FindSubmatch(content); m != nil && p.reverseSignerLayer == "" {
 			p.reverseSignerLayer = string(m[1])
-			break
+		}
+		if strings.Contains(string(content), "concord.store.JsDb(") {
+			p.hasJsDbHost = true
 		}
 	}
 
@@ -333,6 +336,12 @@ pub fn free_bytes_container(payload: Option<std.ffi.Ptr<blooder.BytesContainer>>
 	if p.reverseSignerLayer != "" {
 		provides = append(provides, fmt.Sprintf("%s.rpc.%s", p.appName, p.reverseSignerLayer))
 	}
+	if p.hasJsDbHost {
+		provides = append(provides,
+			"concord.store.JsDbHostSys",
+			"concord.store.JsDbHostLive",
+		)
+	}
 	b.WriteString(`/// Shim-internal: runs on the single core thread for the process
 /// lifetime (blooder AGENTS.md §6). Dart never resolves this symbol.
 @export("RunCore")
@@ -417,6 +426,12 @@ func (p *project) renderMainJs() string {
 	provides = append(provides, p.serverLayers()...)
 	if p.reverseSignerLayer != "" {
 		provides = append(provides, fmt.Sprintf("%s.rpc.%s", p.appName, p.reverseSignerLayer))
+	}
+	if p.hasJsDbHost {
+		provides = append(provides,
+			"concord.store.JsDbHostSys",
+			"concord.store.JsDbHostLive",
+		)
 	}
 	provideList := strings.Join(provides, ", ")
 	var quoted []string
