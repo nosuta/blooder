@@ -31,11 +31,18 @@ pub fn worker_js() -> str {
 // emits one message per frame, in order, and only drains a ring on
 // numeric signals.
 //
-// SQLite on web (OPFS) is NOT here: it arrives via concord-blood's
-// store shim as a separate import set composed through
-// options.env (see ../concord-blood docs/TODO.md "Web persistence
-// (later, with blooder)"). App EntryPoint layers must therefore
-// not open a database on web until that shim lands.
+// Filesystem on web: the WASI libc imports (open/pread/...) are
+// satisfied by the in-host store below — in-memory by default,
+// persisted as one OPFS image file where sync access handles
+// exist (browser workers; options.fs selects). Ownership (this
+// host vs concord-blood) was the open question in concord-blood's
+// docs/TODO.md — decided here: the generic host owns the FS
+// surface, the store layer stays portable. Caveat, spike-verified
+// 2026-12-29: Blood 0.0.25's own wasm Fs write path never reaches
+// the host (buffered writes are dropped; sql.sqlite's Open fails
+// after create+stat with no further syscalls), so web Init still
+// fails closed until the toolchain's wasm Fs/sqlite works — the
+// host surface above is ready for that fix unchanged.
 
 const BLOODER_FATAL_PREFIX = "__blooder_worker_fatal__ ";
 const SHARED_USED_OFFSET = 0;
@@ -160,6 +167,409 @@ function makeRingWriter(sab, slots, slotSize) {
   return new SharedRingWriter(sab, slots, slotSize);
 }
 
+// --- WASI filesystem host --------------------------------------------------
+// Blood wasm links wasi-libc with libc-named imports (open/openat/
+// pread/...). Stubbing them to 0 made sql.sqlite's Open fail (web
+// Init 500). The host satisfies them from a synchronous store: an
+// in-memory map, optionally persisted as a single OPFS image file
+// (sync access handle, flushed on fsync/writable close) — the
+// export/import-image shape concord-blood's web-persistence TODO
+// asks for. Semantics are deliberately permissive (the Blood/
+// SQLite callers here open read-write and manage their own
+// journaling): opens auto-create, TRUNC is honored only on the
+// linux bit, access modes are not enforced.
+
+const FS_IMAGE_NAME = "blooder-fs.img";
+const FS_IMAGE_MAGIC = "BFS1";
+
+function fsNormalizePath(base, rel) {
+  const joined = rel.startsWith("/") ? rel : (base ? `${base}/${rel}` : rel);
+  const parts = [];
+  for (const part of joined.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      parts.pop();
+      continue;
+    }
+    parts.push(part);
+  }
+  return parts.join("/");
+}
+
+function fsParentDirs(path) {
+  const parts = path.split("/").filter((p) => p !== "");
+  const out = [];
+  let acc = "";
+  for (let i = 0; i < parts.length - 1; i++) {
+    acc = acc ? `${acc}/${parts[i]}` : parts[i];
+    out.push(acc);
+  }
+  return out;
+}
+
+function createFsStore() {
+  return { files: new Map(), dirs: new Set([""]), inos: new Map(), nextIno: 1 };
+}
+
+function fsIno(store, path) {
+  let ino = store.inos.get(path);
+  if (ino === undefined) {
+    ino = store.nextIno++;
+    store.inos.set(path, ino);
+  }
+  return ino;
+}
+
+function fsEnsureDirs(store, path) {
+  for (const dir of fsParentDirs(path)) store.dirs.add(dir);
+}
+
+function fsSerializeImage(store) {
+  const enc = new TextEncoder();
+  const chunks = [];
+  const pushU32 = (v) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, v, true);
+    chunks.push(b);
+  };
+  const head = new TextEncoder().encode(FS_IMAGE_MAGIC);
+  chunks.push(head);
+  const entries = [];
+  for (const dir of store.dirs) {
+    if (dir !== "") entries.push({ path: dir, dir: true, data: null });
+  }
+  for (const [path, data] of store.files) {
+    entries.push({ path, dir: false, data });
+  }
+  pushU32(entries.length);
+  for (const e of entries) {
+    const pb = enc.encode(e.path);
+    chunks.push(Uint8Array.of(e.dir ? 1 : 0));
+    pushU32(pb.length);
+    chunks.push(pb);
+    pushU32(e.dir ? 0 : e.data.length);
+    if (!e.dir && e.data.length > 0) chunks.push(e.data);
+  }
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+function fsParseImage(bytes) {
+  try {
+    const magic = new TextDecoder().decode(bytes.subarray(0, 4));
+    if (magic !== FS_IMAGE_MAGIC) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let pos = 4;
+    const count = dv.getUint32(pos, true);
+    pos += 4;
+    const store = createFsStore();
+    const dec = new TextDecoder();
+    for (let i = 0; i < count; i++) {
+      const kind = bytes[pos++];
+      const pathLen = dv.getUint32(pos, true);
+      pos += 4;
+      const path = dec.decode(bytes.subarray(pos, pos + pathLen));
+      pos += pathLen;
+      const size = dv.getUint32(pos, true);
+      pos += 4;
+      if (kind === 1) {
+        store.dirs.add(path);
+      } else {
+        store.files.set(path, bytes.slice(pos, pos + size));
+        pos += size;
+      }
+    }
+    return store;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Loads the OPFS image (if any) into a fresh store and returns a
+// save function writing the whole image back synchronously.
+// Returns null when OPFS sync access is unavailable.
+async function createOpfsFsImage() {
+  try {
+    if (typeof navigator === "undefined" || !navigator.storage || typeof navigator.storage.getDirectory !== "function") {
+      return null;
+    }
+    if (typeof FileSystemSyncAccessHandle === "undefined") return null;
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle(FS_IMAGE_NAME, { create: true });
+    const sync = await handle.createSyncAccessHandle();
+    const size = sync.getSize();
+    let store = createFsStore();
+    if (size > 0) {
+      const image = new Uint8Array(size);
+      sync.read(image, { at: 0 });
+      const parsed = fsParseImage(image);
+      if (parsed) store = parsed;
+    }
+    const save = (s) => {
+      try {
+        const image = fsSerializeImage(s);
+        sync.write(image, { at: 0 });
+        sync.truncate(image.length);
+        sync.flush();
+      } catch (_) { /* persistence is best-effort */ }
+    };
+    return { store, save };
+  } catch (_) {
+    return null;
+  }
+}
+
+function createWasiFs(store, getMemory, onFlush) {
+  const fds = new Map();
+  fds.set(3, { path: "", isDir: true, offset: 0 });
+  let nextFd = 4;
+
+  const mem = () => new Uint8Array(getMemory().buffer);
+  const cstr = (ptr) => {
+    const m = mem();
+    let end = ptr;
+    while (end < m.length && end < ptr + 4096 && m[end] !== 0) end++;
+    return new TextDecoder().decode(m.subarray(ptr, end));
+  };
+  const readBytes = (ptr, len) => mem().slice(ptr, ptr + len);
+  const writeBytes = (ptr, bytes) => {
+    mem().set(bytes, ptr);
+    return bytes.length;
+  };
+  const writeStat = (ptr, path, isDir, size) => {
+    // Hedge both layouts consumers use: preview1 filestat
+    // (filetype u8 @16, size @32, times @40/48/56) and
+    // wasi-libc struct stat (mode u32 @16 with S_IFMT bits,
+    // nlink @24, times @32/40/48, size @56). The mode word
+    // carries both: low byte = preview1 filetype, bits
+    // 12-15 = S_IFREG/S_IFDIR.
+    const buf = new Uint8Array(64);
+    const dv = new DataView(buf.buffer);
+    dv.setBigUint64(0, 1n, true);
+    dv.setBigUint64(8, BigInt(fsIno(store, path)), true);
+    dv.setUint32(16, (isDir ? 0x4000 : 0x8000) | (isDir ? 3 : 4), true);
+    dv.setBigUint64(24, 1n, true);
+    dv.setBigUint64(32, BigInt(size), true);
+    const now = BigInt(Date.now()) * 1000000n;
+    dv.setBigUint64(40, now, true);
+    dv.setBigUint64(48, now, true);
+    dv.setBigUint64(56, now, true);
+    // libc st_size lives at 56 (preview1 ctim's slot) — the
+    // size wins there; ctim is not read by either consumer.
+    dv.setBigUint64(56, BigInt(size), true);
+    writeBytes(ptr, buf);
+  };
+  const num = (v) => (typeof v === "bigint" ? Number(v) : Number(v));
+
+  function allocFd(entry) {
+    const fd = nextFd++;
+    fds.set(fd, entry);
+    return fd;
+  }
+
+  function statOf(path) {
+    if (path === "" || store.dirs.has(path)) return { isDir: true, size: 0 };
+    const data = store.files.get(path);
+    if (data) return { isDir: false, size: data.length };
+    return null;
+  }
+
+  function openInternal(path, flags) {
+    const st = statOf(path);
+    if (st && st.isDir) {
+      return allocFd({ path, isDir: true, offset: 0 });
+    }
+    if (!st) {
+      fsEnsureDirs(store, path);
+      store.files.set(path, new Uint8Array(0));
+    }
+    if ((flags & 512) !== 0) {
+      store.files.set(path, new Uint8Array(0));
+    }
+    return allocFd({ path, isDir: false, offset: 0 });
+  }
+
+  function dirBase(dirfd) {
+    const entry = fds.get(Number(dirfd));
+    return entry ? entry.path : "";
+  }
+
+  function readAt(entry, offset, len) {
+    const data = store.files.get(entry.path) ?? new Uint8Array(0);
+    if (offset >= data.length) return new Uint8Array(0);
+    return data.slice(offset, Math.min(data.length, offset + len));
+  }
+
+  function writeAt(entry, offset, bytes) {
+    let data = store.files.get(entry.path) ?? new Uint8Array(0);
+    const end = offset + bytes.length;
+    if (end > data.length) {
+      const grown = new Uint8Array(end);
+      grown.set(data, 0);
+      data = grown;
+      store.files.set(entry.path, data);
+    }
+    data.set(bytes, offset);
+    return bytes.length;
+  }
+
+  const env = {
+    open(pathPtr, flags) {
+      return openInternal(fsNormalizePath("", cstr(Number(pathPtr))), Number(flags));
+    },
+    openat(dirfd, pathPtr, flags) {
+      return openInternal(fsNormalizePath(dirBase(dirfd), cstr(Number(pathPtr))), Number(flags));
+    },
+    close(fd) {
+      const entry = fds.get(Number(fd));
+      if (!entry) return -1;
+      fds.delete(Number(fd));
+      if (!entry.isDir) onFlush();
+      return 0;
+    },
+    read(fd, bufPtr, len) {
+      const entry = fds.get(Number(fd));
+      if (!entry || entry.isDir) return -1;
+      const bytes = readAt(entry, entry.offset, Number(len));
+      entry.offset += bytes.length;
+      return writeBytes(Number(bufPtr), bytes);
+    },
+    write(fd, bufPtr, len) {
+      const entry = fds.get(Number(fd));
+      if (!entry || entry.isDir) return -1;
+      const n = writeAt(entry, entry.offset, readBytes(Number(bufPtr), Number(len)));
+      entry.offset += n;
+      return n;
+    },
+    pread(fd, bufPtr, len, offset) {
+      const entry = fds.get(Number(fd));
+      if (!entry || entry.isDir) return -1;
+      const bytes = readAt(entry, num(offset), Number(len));
+      return writeBytes(Number(bufPtr), bytes);
+    },
+    rename(oldPtr, newPtr) {
+      const oldPath = fsNormalizePath("", cstr(Number(oldPtr)));
+      const newPath = fsNormalizePath("", cstr(Number(newPtr)));
+      const data = store.files.get(oldPath);
+      if (!data) return -1;
+      fsEnsureDirs(store, newPath);
+      store.files.set(newPath, data);
+      store.files.delete(oldPath);
+      onFlush();
+      return 0;
+    },
+    unlinkat(dirfd, pathPtr) {
+      const path = fsNormalizePath(dirBase(dirfd), cstr(Number(pathPtr)));
+      if (!store.files.delete(path)) return -1;
+      onFlush();
+      return 0;
+    },
+    fchmod() {
+      return 0;
+    },
+    pwrite(fd, bufPtr, len, offset) {
+      const entry = fds.get(Number(fd));
+      if (!entry || entry.isDir) return -1;
+      return writeAt(entry, num(offset), readBytes(Number(bufPtr), Number(len)));
+    },
+    fstat(fd, bufPtr) {
+      const entry = fds.get(Number(fd));
+      if (!entry) return -1;
+      const st = entry.isDir
+        ? { isDir: true, size: 0 }
+        : { isDir: false, size: (store.files.get(entry.path) ?? new Uint8Array(0)).length };
+      writeStat(Number(bufPtr), entry.path, st.isDir, st.size);
+      return 0;
+    },
+    fstatat(dirfd, pathPtr, bufPtr) {
+      const path = fsNormalizePath(dirBase(dirfd), cstr(Number(pathPtr)));
+      const st = statOf(path);
+      if (!st) return -1;
+      writeStat(Number(bufPtr), path, st.isDir, st.size);
+      return 0;
+    },
+    lstat(pathPtr, bufPtr) {
+      const path = fsNormalizePath("", cstr(Number(pathPtr)));
+      const st = statOf(path);
+      if (!st) return -1;
+      writeStat(Number(bufPtr), path, st.isDir, st.size);
+      return 0;
+    },
+    mkdir(pathPtr) {
+      const path = fsNormalizePath("", cstr(Number(pathPtr)));
+      if (store.files.has(path)) return -1;
+      fsEnsureDirs(store, path);
+      store.dirs.add(path);
+      onFlush();
+      return 0;
+    },
+    rmdir(pathPtr) {
+      const path = fsNormalizePath("", cstr(Number(pathPtr)));
+      if (path === "" || !store.dirs.has(path)) return -1;
+      const prefix = `${path}/`;
+      for (const f of store.files.keys()) {
+        if (f.startsWith(prefix)) return -1;
+      }
+      for (const d of store.dirs) {
+        if (d !== path && d.startsWith(prefix)) return -1;
+      }
+      store.dirs.delete(path);
+      onFlush();
+      return 0;
+    },
+    unlink(pathPtr) {
+      const path = fsNormalizePath("", cstr(Number(pathPtr)));
+      if (!store.files.delete(path)) return -1;
+      onFlush();
+      return 0;
+    },
+    ftruncate(fd, size) {
+      const entry = fds.get(Number(fd));
+      if (!entry || entry.isDir) return -1;
+      const n = num(size);
+      let data = store.files.get(entry.path) ?? new Uint8Array(0);
+      if (n < data.length) {
+        data = data.slice(0, n);
+      } else if (n > data.length) {
+        const grown = new Uint8Array(n);
+        grown.set(data, 0);
+        data = grown;
+      }
+      store.files.set(entry.path, data);
+      onFlush();
+      return 0;
+    },
+    fsync() {
+      onFlush();
+      return 0;
+    },
+    fcntl() {
+      return 0;
+    },
+    __wasi_clock_time_get(_id, _precision, resultPtr) {
+      const buf = new Uint8Array(8);
+      new DataView(buf.buffer).setBigUint64(0, BigInt(Date.now()) * 1000000n, true);
+      writeBytes(Number(resultPtr), buf);
+      return 0;
+    },
+    getentropy(ptr, len) {
+      const view = mem().subarray(Number(ptr), Number(ptr) + Number(len));
+      try {
+        crypto.getRandomValues(view);
+      } catch (_) { /* leave zeros */ }
+      return 0;
+    },
+  };
+
+  return { env, flush: onFlush };
+}
+
 // --- host factory ----------------------------------------------------------
 
 /**
@@ -171,6 +581,8 @@ function makeRingWriter(sab, slots, slotSize) {
  *   postMessage: (msg, transfer?) => void (default: global
  *     postMessage of the worker scope; injectable for tests)
  *   nowMs: clock in ms (default Date.now)
+ *   fs: 'memory' | 'opfs' (default auto: OPFS image where sync
+ *     access handles exist, else in-memory)
  *   env: extra import-object entries (e.g. a future concord-blood
  *     OPFS shim); host_post/host_now_ms here win unless overridden
  *     is intentional — extra entries only fill missing imports.
@@ -223,6 +635,25 @@ function createBlooderHost(wasmSource, options = {}) {
     if (done) rings.delete(key);
   }
 
+  // WASI filesystem (see createWasiFs): in-memory by default,
+  // OPFS-image-backed where available (options.fs: 'memory' |
+  // 'opfs' | auto). Loaded before instantiation in init().
+  const fsStore = createFsStore();
+  let fsSave = () => {};
+  const fsMode = options.fs ?? "auto";
+  async function prepareFs() {
+    if (fsMode === "memory") return;
+    const loaded = await createOpfsFsImage();
+    if (loaded) {
+      fsStore.files = loaded.store.files;
+      fsStore.dirs = loaded.store.dirs;
+      fsStore.inos = loaded.store.inos;
+      fsStore.nextIno = loaded.store.nextIno;
+      fsSave = loaded.save;
+    }
+  }
+  const wasiFs = createWasiFs(fsStore, memory, () => fsSave(fsStore));
+
   const env = {
     host_post(port, ptr, len) {
       const bytes = view(ptr, len).slice();
@@ -233,6 +664,9 @@ function createBlooderHost(wasmSource, options = {}) {
       return BigInt(Math.trunc(nowMs()));
     },
   };
+  for (const [name, fn] of Object.entries(wasiFs.env)) {
+    if (!(name in env)) env[name] = fn;
+  }
   for (const [name, fn] of Object.entries(extraEnv)) {
     if (!(name in env)) env[name] = fn;
   }
@@ -278,6 +712,7 @@ function createBlooderHost(wasmSource, options = {}) {
       return state;
     },
     async init() {
+      await prepareFs();
       const mod =
         wasmSource instanceof WebAssembly.Module
           ? wasmSource
@@ -330,7 +765,7 @@ function createBlooderHost(wasmSource, options = {}) {
 // this classic script in a vm context and retrieves the factory).
 if (typeof globalThis !== 'undefined') {
   globalThis.__createBlooderHost = createBlooderHost;
-  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter };
+  globalThis.__blooderWebInternals = { parseRequestPort, isDoneFrame, makeRingWriter, createWasiFs, createFsStore, fsSerializeImage, fsParseImage };
 }
 
 // --- classic worker bootstrap ---------------------------------------------

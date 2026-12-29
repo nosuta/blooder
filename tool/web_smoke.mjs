@@ -20,7 +20,7 @@ const blooderLayout = JSON.parse(readFileSync(new URL('../web/shared_ring_layout
 assert.deepEqual(blooderLayout, { controlBytes: 16, usedOffset: 0, frameHeaderBytes: 4 });
 
 // --- load worker.js factory --------------------------------------------------
-const sandbox = { console, WebAssembly };
+const sandbox = { console, WebAssembly, TextEncoder, TextDecoder, BigInt, crypto };
 vm.createContext(sandbox);
 vm.runInContext(readFileSync(new URL('../web/worker.js', import.meta.url), 'utf8'), sandbox, {
   filename: 'worker.js',
@@ -283,5 +283,61 @@ reset();
 // Pump is a safe no-op between deliveries.
 host.pump();
 assert.deepEqual(messages, [], 'pump must not post');
+
+// Pump is a safe no-op between deliveries.
+host.pump();
+assert.deepEqual(messages, [], 'pump must not post');
+
+// --- WASI filesystem host ---------------------------------------------------
+// The FS env satisfies the libc-named imports (open/pread/...) from
+// an in-memory store (OPFS image where available). Drive it
+// directly against a fake memory: create/write/read/stat/rename/
+// unlink plus the image codec round-trip.
+{
+  const internals = sandbox.__blooderWebInternals;
+  assert.equal(typeof internals.createWasiFs, 'function', 'worker.js must expose the FS host');
+  const fakeMemory = { buffer: new ArrayBuffer(65536) };
+  const mem = new Uint8Array(fakeMemory.buffer);
+  const dv = new DataView(fakeMemory.buffer);
+  const putStr = (ptr, s) => {
+    const b = enc.encode(s);
+    mem.set(b, ptr);
+    mem[ptr + b.length] = 0;
+    return ptr;
+  };
+  const store = internals.createFsStore();
+  const fsEnv = internals.createWasiFs(store, () => fakeMemory, () => {}).env;
+
+  const fd = fsEnv.open(putStr(100, 'dir/db.bin'), 0, 0);
+  assert.ok(fd >= 4, 'open returns a fresh fd');
+  mem.set(enc.encode('hello'), 1000);
+  assert.equal(fsEnv.write(fd, 1000, 5), 5, 'write count');
+  assert.equal(fsEnv.pread(fd, 2000, 5, 0), 5, 'pread count');
+  assert.deepEqual([...mem.subarray(2000, 2005)], [...enc.encode('hello')], 'pread bytes');
+  assert.equal(fsEnv.fstat(fd, 3000), 0, 'fstat ok');
+  assert.equal(dv.getBigUint64(3000 + 32, true), 5n, 'fstat size (preview1 offset)');
+  assert.equal(dv.getUint32(3000 + 16, true) & 0xf000, 0x8000, 'fstat mode regular');
+  assert.equal(fsEnv.close(fd), 0, 'close ok');
+  const fd2 = fsEnv.open(putStr(100, 'dir/db.bin'), 0, 0);
+  assert.equal(fsEnv.pread(fd2, 2000, 5, 0), 5, 'reopen pread count');
+  assert.deepEqual([...mem.subarray(2000, 2005)], [...enc.encode('hello')], 'data persists in store');
+  assert.equal(fsEnv.rename(putStr(100, 'dir/db.bin'), putStr(200, 'dir/db2.bin')), 0, 'rename ok');
+  assert.equal(fsEnv.lstat(putStr(100, 'dir/db.bin'), 3000), -1, 'old path gone');
+  assert.equal(fsEnv.lstat(putStr(200, 'dir/db2.bin'), 3000), 0, 'new path stats');
+  assert.equal(fsEnv.unlink(putStr(200, 'dir/db2.bin')), 0, 'unlink ok');
+  assert.equal(fsEnv.lstat(putStr(200, 'dir/db2.bin'), 3000), -1, 'unlinked path misses');
+  assert.equal(fsEnv.__wasi_clock_time_get(0, 0, 4000), 0, 'clock ok');
+  assert.ok(dv.getBigUint64(4000, true) > 0n, 'clock wrote a timestamp');
+  assert.equal(fsEnv.getentropy(5000, 16), 0, 'getentropy ok');
+  // Image codec round-trip preserves files.
+  const fd3 = fsEnv.open(putStr(100, 'keep.bin'), 0, 0);
+  mem.set(enc.encode('payload!'), 1000);
+  fsEnv.write(fd3, 1000, 8);
+  fsEnv.close(fd3);
+  const restored = internals.fsParseImage(internals.fsSerializeImage(store));
+  assert.ok(restored, 'image parses');
+  assert.deepEqual([...restored.files.get('keep.bin')], [...enc.encode('payload!')], 'image file bytes');
+  assert.ok(restored.dirs.has('dir'), 'image keeps dirs');
+}
 
 console.log('web_smoke: PASS', wasmPath);

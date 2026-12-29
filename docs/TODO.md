@@ -202,6 +202,19 @@ codegen second, CLI rewrite last, web last.
       `options.env` extension point, per the nostr-blood web host
       contract. No blooder-side OPFS code until concord lands it;
       app EntryPoint layers must not open a database on web yet.)
+      Update (slice 26, 2026-12-29): ownership decided the other
+      way — the blooder web host owns the FS surface.
+      `web/worker.js` now satisfies the wasi-libc FS imports
+      (open/openat/pread/pwrite/fstat/...) from an in-memory
+      store persisted as one OPFS image file (sync access
+      handle, flushed on fsync/writable close; in-memory where
+      OPFS is unavailable). Verified by FS unit checks in the
+      node smoke. Remaining blocker is inside the toolchain:
+      Blood 0.0.25's wasm Fs write path never reaches the host
+      (spike-verified: writes are dropped, sql.sqlite Open
+      fails after create+stat with no further syscalls), so
+      web Init still fails closed until a toolchain fix. The
+      host side needs no further change when that lands.
 
 ## Phase 6 — CLI rewrite (last)
 
@@ -356,6 +369,11 @@ codegen second, CLI rewrite last, web last.
       (per-recipient certificates minted with the held
       certifier, secret+cert delivered over the access
       plane; nosuta BackfillAccess routes here unchanged).
+      Slice 26: web host WASI-FS (worker.js satisfies the
+      libc FS imports from an in-memory store persisted as
+      one OPFS image; spike-verified that Blood 0.0.25 wasm
+      Fs writes/sqlite Open are broken toolchain-side, so
+      web Init still fails closed — host side is ready).
       Remaining honest 501s: LoginNip07 (deferred by
       decision until the web reverse round-trip exists).
       Remaining Step 3: per-service handler
